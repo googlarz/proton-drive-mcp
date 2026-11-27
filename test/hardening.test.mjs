@@ -4,9 +4,15 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 
-import { validateRemotePath, validateTrashPath } from "../dist/utils/validation.js";
+import { validateRemotePath, validateTrashPath, stripTrailingSlashes } from "../dist/utils/validation.js";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { flagProblem } from "../dist/cli.js";
+import { walkTree, invalidatePath } from "../dist/services/walk.js";
+import { planCleanup } from "../dist/services/cleanup.js";
+import { describeOperation } from "../dist/utils/describeOperation.js";
 import { DriveService } from "../dist/services/drive.js";
-import { makeSandbox, fakeEnv, nonVersionCalls, startServer, DIST_CLI } from "./helpers/mcp-client.mjs";
+import { makeSandbox, fakeEnv, nonVersionCalls, readArgvLog, startServer, DIST_CLI, ROOT } from "./helpers/mcp-client.mjs";
 import { withServer, text } from "./helpers/approval-harness.mjs";
 
 const INSIDE = [
@@ -152,8 +158,9 @@ describe("permanent delete: only items inside the trash", () => {
     return new Promise((resolve) => {
       execFile(process.execPath, [DIST_CLI, ...args], { env: fakeEnv("json", sb), timeout: 20_000 }, (err, stdout, stderr) => {
         const calls = nonVersionCalls(sb.argvLog);
+        const allCalls = readArgvLog(sb.argvLog);
         sb.cleanup();
-        resolve({ code: err ? err.code : 0, stdout, stderr, calls });
+        resolve({ code: err ? err.code : 0, stdout, stderr, calls, allCalls });
       });
     });
   };
@@ -187,7 +194,7 @@ describe("permanent delete: only items inside the trash", () => {
 
   it("terminal CLI: an empty value is refused, not dropped", async () => {
     for (const flag of ["--password", "--expiration", "--role"]) {
-      const r = await runCli(["share", "set-url", "/my-files/a", flag, "", "--confirm"]);
+      const r = await runCli(["share", "set-url", "/my-files/a", flag, ""]);
       assert.notEqual(r.code, 0, flag);
       assert.match(r.stderr, new RegExp(`${flag} requires a value`));
       assert.deepEqual(r.calls, []);
@@ -195,10 +202,81 @@ describe("permanent delete: only items inside the trash", () => {
   });
 
   it("terminal CLI: a separate value, '=' included, still reaches the CLI", async () => {
-    const r = await runCli(["share", "set-url", "/my-files/a", "--role", "viewer", "--password", "a=b", "--confirm"]);
+    const r = await runCli(["share", "set-url", "/my-files/a", "--role", "viewer", "--password", "a=b"]);
     assert.equal(r.code, 0, r.stderr);
     const sent = r.calls.at(-1);
     assert.equal(sent[sent.indexOf("--password") + 1], "a=b");
+  });
+
+  it("terminal CLI: unknown and look-alike flags are refused before any CLI call, without repeating them", async () => {
+    for (const args of [
+      ["share", "set-url", "/my-files/a", "--pasword", "s3cretValue"],
+      ["share", "set-url", "/my-files/a", "-password", "s3cretValue"],
+      ["share", "set-url", "/my-files/a", "-ps3cretValue"],
+      ["share", "set-url", "/my-files/a", "\u2013password", "s3cretValue"],
+      ["share", "set-url", "/my-files/a", "\u2014password", "s3cretValue"],
+      ["share", "set-url", "/my-files/a", "--password", "pw", "--confirm"],
+      ["share", "set-url", "/my-files/a", "--Password", "s3cretValue"],
+      ["trash", "empty", "--confirm", "--dry-run"],
+      ["trash", "/my-files/a", "--s3cretValue"],
+      ["delete", "/trash/a", "--confrim"],
+      ["delete", "/trash/a", "--confirm", "-s3cretValue"],
+      ["bulk-trash", "/my-files/a", "--yes"],
+      ["restore", "/trash/a", "--confirm"],
+      ["list", "/my-files", "--refresh"],
+      ["upload", "./x", "/my-files", "--file-conflicts", "replace"],
+      ["--confirm", "trash", "empty"],
+      ["-s3cretValue", "list", "/my-files"],
+      ["doctor", "--help"],
+    ]) {
+      const r = await runCli(args);
+      assert.notEqual(r.code, 0, args.join(" "));
+      assert.match(r.stderr, /is not a flag of|must come before its flags/, args.join(" "));
+      assert.doesNotMatch(r.stderr + r.stdout, /s3cretValue/);
+      assert.deepEqual(r.allCalls, [], args.join(" "));
+    }
+  });
+
+  // Words before the first placeholder are the command; every --flag in its block of the help text must be accepted.
+  it("terminal CLI: every flag in the help text is accepted by its command", async () => {
+    const help = (await runCli(["--help"])).stdout;
+    const body = help.slice(help.indexOf("Commands:") + "Commands:".length, help.indexOf("\nFlags:"));
+    const blocks = [];
+    for (const line of body.split("\n")) {
+      if (/^  \S/.test(line)) blocks.push(line.trim());
+      else if (blocks.length) blocks[blocks.length - 1] += ` ${line.trim()}`;
+    }
+    let checked = 0;
+    for (const block of blocks) {
+      const words = [];
+      for (const w of block.split(/\s+/).slice(0, 2)) { if (!/^[a-z][a-z-]*$/.test(w)) break; words.push(w); }
+      // `delete <path>|--uid <uid> --confirm`: the flags may follow the placeholder directly.
+      const flags = block.match(/--[a-z][a-z0-9-]*/g) ?? [];
+      for (const flag of flags) {
+        assert.equal(flagProblem([...words, flag]), undefined, `${words.join(" ")} ${flag}`);
+        assert.equal(flagProblem([...words, "/x", flag, "v", "--json"]), undefined, `${words.join(" ")} /x ${flag}`);
+        checked++;
+      }
+    }
+    assert.ok(blocks.length > 40 && checked > 60, `${blocks.length} commands, ${checked} flags`);
+  });
+
+  it("terminal CLI: every example in the README is accepted", () => {
+    const examples = readFileSync(join(ROOT, "README.md"), "utf8").split("\n")
+      .map((l) => l.trim()).filter((l) => l.startsWith("proton-drive-cli "))
+      .map((l) => l.replace(/\s+#.*$/, "").replace(/[[\]]/g, " ").split(/\s+/).slice(1).filter(Boolean));
+    assert.ok(examples.length > 20, String(examples.length));
+    for (const args of examples) assert.equal(flagProblem(args), undefined, args.join(" "));
+  });
+
+  it("terminal CLI: values and positionals that only resemble flags are left alone", () => {
+    for (const args of [
+      ["search", "/my-files", "--query", "-draft"], ["share", "set-url", "/my-files/a", "--password", "a=b"],
+      ["share", "invite", "/my-files/a", "bob@pm.me", "viewer", "--message", "hi - there"], ["delete", "--uid", "-AbC_1~x", "--confirm"],
+      ["restore", "--uid", "-AbC_1~x"], ["rename", "/my-files/a - b", "c-d"], ["move", "/my-files/\u2013 old", "/my-files/new"],
+      ["album", "create", "2026 \u2013 Summer"], ["approve", "K7Q2-M9XD"], ["undo", "--confirm", "K7Q2-M9XD"],
+      ["bulk-move", "/my-files/B", "/my-files/a", "--confirm"], ["--json", "list", "/my-files"], ["--help"], ["-h"], [],
+    ]) assert.equal(flagProblem(args), undefined, args.join(" "));
   });
 
   it("terminal CLI: a trash path is still deleted with --confirm", async () => {
@@ -298,4 +376,44 @@ describe("drive_auth_status: untested CLI version warning", () => {
       assert.equal("cliVersionWarning" in r.data, false);
     });
   }
+});
+
+// "x/" and "x\" are siblings; "/my-files/x\/" must never be shortened to "/my-files/x\".
+describe("an escaped trailing slash survives every place that strips slashes", () => {
+  const SLASH = "/my-files/x\\/", BACKSLASH = "/my-files/x\\";
+
+  it("the helper keeps it and drops only unescaped slashes", () => {
+    for (const [given, kept] of [[SLASH, SLASH], [`${SLASH}//`, SLASH], [BACKSLASH, BACKSLASH], ["/a//", "/a"], ["/", "/"], ["//", "/"], ["", ""]]) {
+      assert.equal(stripTrailingSlashes(given), kept, JSON.stringify(given));
+    }
+  });
+
+  it("a walk lists the folder that was asked for", async () => {
+    for (const root of [SLASH, `${SLASH}/`]) {
+      const calls = [];
+      const drive = new DriveService(async (args) => { calls.push(args); return []; });
+      invalidatePath("/");
+      await walkTree(drive, root, { refresh: true });
+      assert.equal(calls.find((c) => c[1] === "list")[2], SLASH);
+    }
+  });
+
+  it("cleanup plans only inside that folder, not inside its sibling", () => {
+    const node = (type, path, uid) => ({ type, path, uid, parentUid: "p", isShared: false, isSharedByUrl: false });
+    const file = (path, uid, sha1) => ({ ...node("file", path, uid), size: 5000, sha1, mtime: "2024-01-01T00:00:00.000Z" });
+    const inSlash = [file(`${SLASH}/a`, "1", "a".repeat(40)), file(`${SLASH}/b`, "2", "a".repeat(40))];
+    const inSibling = [file(`${BACKSLASH}/c`, "3", "b".repeat(40)), file(`${BACKSLASH}/d`, "4", "b".repeat(40))];
+    const plan = planCleanup({
+      nodes: [node("folder", SLASH, "s"), node("folder", BACKSLASH, "k"), ...inSlash, ...inSibling],
+      rootPath: SLASH, fixes: ["duplicates"], trashNames: new Map(), complete: true, rootShared: false,
+    });
+    assert.equal(plan.ok, true, plan.reason);
+    assert.equal(plan.items.length, 1);
+    assert.ok(plan.items[0].path.startsWith(`${SLASH}/`), plan.items[0].path);
+  });
+
+  it("the approval sentence names the item, not its sibling", () => {
+    const sentence = (path) => describeOperation({ tool: "drive_delete", effect: "irreversible", fields: { path } }).split("\n")[0];
+    assert.notEqual(sentence("/trash/x\\/"), sentence("/trash/x\\"));
+  });
 });

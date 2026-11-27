@@ -6,7 +6,8 @@
 - Permanent delete (`drive_delete` and `proton-drive-cli delete`) now takes exactly one item directly under `/trash/` or `/photos-trash/`. Any other path, nested trash paths included, is refused before anyone is asked and before any CLI command. Until now this was left to the CLI.
 - A path ending in an escaped slash (`/trash/x\/`, an item named `x/`) is no longer shortened to `/trash/x\`, which names a sibling called `x\`: a delete or restore by path or uid could act on that sibling.
 - The check that refuses same-named trashed items now covers every trash path, names ending in `\` included.
-- `proton-drive-cli` refuses the `--flag=value` form and empty flag values before any CLI call. Both were ignored, so `share set-url <path> --password=... --confirm` created a link without a password.
+- `proton-drive-cli` accepts only each command's own flags, plus `--json`. Unknown or misspelled flags, single or typographic dashes, the `--flag=value` form and empty flag values are refused before any CLI call, without repeating them. They were ignored, so `share set-url <path> --pasword ...` or `--password=...` created a link without a password. A script that passes a flag a command does not take (for example `restore ... --confirm`) now fails.
+- Folder walks (usage, tree, search, checkup, cleanup) no longer shorten a path ending in an escaped slash, so a folder named `x/` is not read, or cleaned up, as its sibling `x\`.
 - A link password or expiration starting with `-` is no longer repeated in the error message.
 
 ### Changed
@@ -15,6 +16,7 @@
 - `drive_auth_status` returns `cliVersionWarning` when the CLI version is untested or unreadable, so clients that hide stderr show it too.
 
 ### Fixed
+- Approval summaries and the destination checks of rename, copy and bulk move split a path ending in an escaped slash at the right place.
 - Deleting by uid a trashed item with a tab, line break or other control character in its name now says why it cannot be done here and what to do instead.
 - Validating a path with a very long run of slashes no longer takes quadratic time.
 

@@ -6,6 +6,7 @@ import { canonical } from "./audit.js";
 import { describeOperation } from "./describeOperation.js";
 import type { DialogAnswer } from "./macDialog.js";
 import { showValueStrict } from "./text.js";
+import { splitRemotePath } from "../services/drive.js";
 
 // ---- Operation: what is shown = what is hashed = what runs -------------------------------------------------------
 
@@ -86,7 +87,7 @@ const KEY_OK = /^[A-Za-z][A-Za-z0-9_]{0,40}$/;
 const LIST_FULL_MAX = 50;
 const FOLDER_LINES_MAX = 50;
 
-const parentOf = (p: string) => p.slice(0, p.lastIndexOf("/")) || "/";
+const parentOf = (p: string) => splitRemotePath(p).parent;
 /** The path an undo line "<now> -> <before>" is about: folder counts group by the first path, so the destination never decides the folder. */
 const leadPath = (line: string) => line.split(" -> ", 1)[0];
 

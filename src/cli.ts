@@ -159,6 +159,58 @@ function requireEmail(value: string): string {
   return "" as never; // unreachable; process.exit(1) above always terminates
 }
 
+// Every flag each command takes; a trailing "=" marks one whose value is the next argument. --json is accepted everywhere.
+// A "command subcommand" key wins over the bare command.
+const COMMAND_FLAGS: Record<string, string> = {
+  auth: "", version: "", list: "", info: "--verbose", read: "--max-chars= --offset=",
+  tree: "--depth= --limit= --folders-only --refresh",
+  search: "--query= --glob= --type= --media-type= --ext= --min-size= --max-size= --after= --before= --sort= --limit= --offset= --refresh",
+  mkdir: "", upload: "--file-conflict= --folder-conflict= --skip-thumbnails --confirm", download: "--file-conflict= --folder-conflict= --confirm",
+  rename: "", move: "", delete: "--uid= --confirm", copy: "--name=", restore: "--uid=",
+  share: "", "share audit": "--refresh", "share invite": "--message=", "share remove-all": "--confirm", "share set-url": "--role= --password= --expiration=",
+  trash: "", "trash empty": "--confirm", "bulk-move": "--confirm", "bulk-trash": "--confirm",
+  "sync-plan": "--direction= --compare= --ignore= --limit=", usage: "--top= --older-than= --refresh",
+  duplicates: "--min-size= --verify --max-verify-bytes= --max-verify-total-bytes= --limit= --refresh",
+  checkup: "--finding= --no-sharing --refresh --limit= --offset=", undo: "--list --confirm", invitation: "",
+  album: "", "album update": "--name= --cover-photo-uid=", "album delete": "--confirm --force --save", "album photos": "--load-details",
+  photo: "", "photo timeline": "--load-details", "photo download": "--conflict= --confirm", "photo upload": "--conflict=",
+  index: "", approvals: "", approve: "", deny: "", doctor: "--config=", init: "--config= --write",
+  "setup-claude-desktop": "--config= --sync-path= --write",
+};
+/** Anything starting with "-", and a word behind a typographic dash (what autocorrect makes of "--password"). */
+const LOOKS_LIKE_FLAG = /^-|^[\p{Pd}\u2212]+[a-z][a-z0-9-]*$/iu;
+
+/**
+ * Why these arguments are refused, or undefined. Flags are matched as whole arguments, so anything else that looks like one
+ * (a typo, "-password", "--password=x") would be ignored and the command would run without it. Nothing from a refused
+ * argument is repeated: it may hold a password.
+ */
+export function flagProblem(argv: string[]): string | undefined {
+  const joined = argv.findIndex((a) => a.startsWith("--") && a.includes("="));
+  if (joined !== -1) {
+    return `Argument ${joined + 1} uses the --flag=value form, which is not supported. Write the flag and its value as two arguments: --flag value. Nothing was done.`;
+  }
+  const [cmd, sub] = argv.filter((a) => a !== "--json");
+  if (cmd === undefined || cmd === "--help" || cmd === "-h") return undefined;
+  if (LOOKS_LIKE_FLAG.test(cmd)) return "The command must come before its flags (see proton-drive-cli --help). Nothing was done.";
+  const key = [`${cmd} ${sub}`, cmd].find((k) => Object.hasOwn(COMMAND_FLAGS, k));
+  if (key === undefined) return undefined; // an unknown command is reported by run()
+  const flags = COMMAND_FLAGS[key].split(" ").filter(Boolean);
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--json" || !LOOKS_LIKE_FLAG.test(a)) continue;
+    if (flags.includes(a)) continue;
+    if (flags.includes(`${a}=`)) {
+      // Its value is skipped, whatever it starts with; a missing one is reported by getFlag.
+      if (argv[i + 1] && !argv[i + 1].startsWith("--")) i++;
+      continue;
+    }
+    const known = [...flags.map((f) => f.replace("=", "")), "--json"].join(", ");
+    return `Argument ${i + 1} is not a flag of '${key}' (its flags: ${known}). Nothing was done.`;
+  }
+  return undefined;
+}
+
 function getFlag(flag: string): string | undefined {
   const idx = args.indexOf(flag);
   if (idx === -1) return undefined;
@@ -369,11 +421,9 @@ async function run() {
   const positional = args.filter((a) => a !== "--json");
   const [cmd, sub, ...rest] = positional;
 
-  // Flags are matched as whole arguments, so `--password=x` would be ignored and the command would run without it.
-  // Nothing from the argument is echoed: it may hold a password.
-  const joined = args.findIndex((a) => a.startsWith("--") && a.includes("="));
-  if (joined !== -1) {
-    console.error(`Argument ${joined + 1} uses the --flag=value form, which is not supported. Write the flag and its value as two arguments: --flag value. Nothing was done.`);
+  const problem = flagProblem(args);
+  if (problem) {
+    console.error(problem);
     process.exit(1);
   }
 

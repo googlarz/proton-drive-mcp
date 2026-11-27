@@ -18,6 +18,7 @@ import { basename } from "node:path";
 import {
   DriveService,
   joinRemote,
+  splitRemotePath,
   type FileConflictStrategy,
   type FolderConflictStrategy,
   type FileDownloadConflictStrategy,
@@ -1527,9 +1528,10 @@ export function rootsRefusal(name: string, a: Record<string, unknown>, roots: st
 }
 
 function resultingPaths(name: string, a: Record<string, unknown>): string[] {
-  const base = (p: string) => p.slice(p.lastIndexOf("/") + 1); // validated paths have no trailing slash
-  const join = (dir: string, leaf: string) => `${dir === "/" ? "" : dir}/${leaf}`;
-  const parentOf = (p: string) => p.slice(0, p.lastIndexOf("/")) || "/";
+  // Escape-aware: a validated path may end in an escaped slash ("/a/x\\/" is the item "x/").
+  const base = (p: string) => splitRemotePath(p).name;
+  const join = joinRemote;
+  const parentOf = (p: string) => splitRemotePath(p).parent;
   if (name === "drive_move") return [validateRemotePath(a.destinationPath)];
   if (name === "drive_rename") return [join(parentOf(validateRemotePath(a.path)), validateName(a.newName))];
   if (name === "drive_copy") {

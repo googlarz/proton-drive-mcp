@@ -21,6 +21,8 @@ import type { WalkNode } from "./walk.js";
 import { findDuplicateCandidates } from "./analytics.js";
 import { looksSecret } from "./contentIndex.js";
 import { CLEANUP_MIN_SIZE } from "./cleanup.js";
+import { joinRemote } from "./drive.js";
+import { stripTrailingSlashes } from "../utils/validation.js";
 
 export type CheckupFinding = "duplicates" | "empty-folders" | "large-old" | "public-links" | "outside-access" | "sensitive-exposed" | "trash";
 export const CHECKUP_FINDINGS: readonly CheckupFinding[] = ["duplicates", "empty-folders", "large-old", "public-links", "outside-access", "sensitive-exposed", "trash"];
@@ -176,7 +178,7 @@ function duplicateItems(nodes: WalkNode[], rootPath: string | undefined, via: Ma
     // Conservative stand-in for plan 3.2 rule 3 (cleanup.ts owns the exact test): claimed sha1, identical size of at least CLEANUP_MIN_SIZE
     // (cleanup ignores smaller files, so `fixableCount` must not count them), all inside the root, nothing shared.
     const eligible = g.kind === "claimed-sha1" && sizes.size === 1 && [...sizes][0] >= CLEANUP_MIN_SIZE
-      && g.members.every((m) => (rootPath === undefined || m.path.startsWith(rootPath.replace(/\/+$/, "") + "/")) && via.get(m) === undefined);
+      && g.members.every((m) => (rootPath === undefined || m.path.startsWith(joinRemote(stripTrailingSlashes(rootPath), ""))) && via.get(m) === undefined);
     bytes += g.members.reduce((s, m) => s + sizeOf(m), 0) - Math.max(...g.members.map(sizeOf));
     for (const m of g.members) {
       if (m === keeper) continue;

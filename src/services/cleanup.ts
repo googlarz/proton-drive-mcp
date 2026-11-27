@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { findDuplicateCandidates, keeperOf, type DuplicateGroup } from "./analytics.js";
 import { baseName, parentPath, DEFAULT_EXCLUDE, type WalkNode } from "./walk.js";
 import { canonical } from "../utils/audit.js";
+import { stripTrailingSlashes } from "../utils/validation.js";
 
 // ---- drive_cleanup: the pure planner --------------------------------------------------------------------------
 // No I/O. The server walks the drive, lists /trash, optionally verifies duplicate groups, and hands the results here.
@@ -78,7 +79,6 @@ const REASON = {
 
 const refuse = (reason: string): CleanupPlan => ({ ok: false, reason });
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
-const normRoot = (p: string) => (p.length > 1 ? p.replace(/\/+$/, "") || "/" : p);
 
 /** 0 = known unshared, 1 = unknown, 2 = shared. Unknown means the listing gave no share flag at all. */
 type Share = 0 | 1 | 2;
@@ -95,7 +95,7 @@ export function planCleanup(input: CleanupInput): CleanupPlan {
   if (fixes.size === 0) return refuse("no fixes requested");
   for (const f of fixes) if (f !== "duplicates" && f !== "empty-folders") return refuse(`unknown fix: ${String(f)}`);
 
-  const root = normRoot(input.rootPath);
+  const root = stripTrailingSlashes(input.rootPath);
   const inside = (p: string) => p !== root && (root === "/" ? p.startsWith("/") : p.startsWith(root + "/"));
   // Fail closed: a node we cannot identify under the path could be the only child of a "empty" folder or a hidden group member.
   const usable = (n: WalkNode) => typeof n.uid === "string" && n.uid !== "";

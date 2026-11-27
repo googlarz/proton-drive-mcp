@@ -33,11 +33,17 @@ export function validateRemotePath(path: unknown): string {
   if (!p.startsWith("/")) throw new Error(`remote path must be absolute (start with '/'): ${p}`);
   // "/a/b/" and "/a/b" are the same node; a trailing slash only confuses the
   // dirname/basename splitting done by mkdir/move and is echoed back verbatim.
-  // An escaped slash is part of the name: "/trash/x\/" is the item "x/", while "/trash/x\" is its sibling "x\".
-  // A loop, not /\/+$/: that regex backtracks quadratically on long runs of '/'.
-  let end = p.length;
-  while (end > 1 && p[end - 1] === "/" && p[end - 2] !== "\\") end--;
-  return p.slice(0, end);
+  return stripTrailingSlashes(p);
+}
+
+/**
+ * Drops the trailing slashes of a remote path ("/" stays). An escaped slash is part of the name: "/trash/x\/" is the item
+ * "x/", while "/trash/x\" is its sibling "x\". A loop, not /\/+$/: that regex backtracks quadratically on long runs of '/'.
+ */
+export function stripTrailingSlashes(path: string): string {
+  let end = path.length;
+  while (end > 1 && path[end - 1] === "/" && path[end - 2] !== "\\") end--;
+  return path.slice(0, end);
 }
 
 // Permanent delete: exactly one item directly under a trash root may be named. The CLI refuses live paths too, but a
