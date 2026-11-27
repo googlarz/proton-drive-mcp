@@ -65,6 +65,9 @@ function unwrapResult(value: unknown, fallback = ""): string {
 // every path-based tool (info, download, move, rename, delete, ...) fail
 // with "Node not found", while the correctly escaped form ("/parent/raw\/slash")
 // resolves. list() must escape names before building the path it returns.
+//
+// Backslashes are deliberately not escaped: the CLI's splitPathSegments treats
+// only "\/" as an escape, so a doubled backslash would name a different node.
 function escapeNameForPath(name: string): string {
   return name.replace(/\//g, "\\/");
 }
