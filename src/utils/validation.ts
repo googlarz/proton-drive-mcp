@@ -32,7 +32,10 @@ export function validateRemotePath(path: unknown): string {
   if (!p.startsWith("/")) throw new Error(`remote path must be absolute (start with '/'): ${p}`);
   // "/a/b/" and "/a/b" are the same node; a trailing slash only confuses the
   // dirname/basename splitting done by mkdir/move and is echoed back verbatim.
-  return p.length > 1 ? p.replace(/\/+$/, "") || "/" : p;
+  // A loop, not /\/+$/: that regex backtracks quadratically on long runs of '/'.
+  let end = p.length;
+  while (end > 1 && p[end - 1] === "/") end--;
+  return p.slice(0, end);
 }
 
 // Explicit path list for bulk tools: non-empty, capped, every entry a valid remote path.
@@ -86,7 +89,8 @@ export function validateName(name: unknown): string {
 // trailing spaces must reach the CLI unchanged.
 export function validateFlagValue(value: unknown, label: string): string {
   const v = asString(value, label);
-  if (v.startsWith("-")) throw new Error(`${label} must not start with '-': ${v}`);
+  // The value is not echoed: it may be the link password, and errors get printed and logged.
+  if (v.startsWith("-")) throw new Error(`${label} must not start with '-'`);
   if (CONTROL_RE.test(v)) throw new Error(`${label} contains control characters`);
   return v;
 }

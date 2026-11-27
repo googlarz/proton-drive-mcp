@@ -212,6 +212,14 @@ describe("list", () => {
     assert.equal(files[0].name, "raw/slash");
     assert.equal(files[0].path, "/my-files/raw\\/slash");
   });
+
+  it("leaves a backslash in a name as is: the CLI reads only '\\/' as an escape", async () => {
+    const t = makeRunner();
+    const drive = new DriveService(t.runner);
+    t.setResult([{ uid: "abc~6", name: { ok: true, value: "back\\slash" }, type: "file" }]);
+    const files = await drive.list("/my-files");
+    assert.equal(files[0].path, "/my-files/back\\slash");
+  });
 });
 
 describe("info", () => {
@@ -1060,6 +1068,19 @@ describe("validatePath", () => {
 
 // ─── validateRemotePath ───────────────────────────────────────────────────────
 describe("validateRemotePath", () => {
+  it("strips trailing slashes, keeping the root", () => {
+    assert.equal(validateRemotePath("/my-files//a///"), "/my-files//a");
+    assert.equal(validateRemotePath("///"), "/");
+    assert.equal(validateRemotePath("/"), "/");
+  });
+
+  it("handles a long run of slashes in linear time", () => {
+    const p = "/" + "/".repeat(200_000) + "x";
+    const start = performance.now();
+    assert.equal(validateRemotePath(p), p);
+    assert.ok(performance.now() - start < 1000, "the old regex took over 10 s here");
+  });
+
   it("accepts absolute remote path", () => {
     assert.equal(validateRemotePath("/my-files/report.pdf"), "/my-files/report.pdf");
   });
@@ -1135,6 +1156,10 @@ describe("validateFlagValue", () => {
 
   it("throws on leading dash (flag injection) — confirmed live against the real CLI", () => {
     assert.throws(() => validateFlagValue("-x", "password"), /password must not start with '-'/);
+  });
+
+  it("does not repeat the rejected value: it may be the link password", () => {
+    assert.throws(() => validateFlagValue("-hunter2", "password"), (e) => !e.message.includes("hunter2"));
   });
 
   it("throws on control characters", () => {
