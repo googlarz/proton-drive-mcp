@@ -143,7 +143,7 @@ function requirePath(value: string | undefined, usage: string): string {
 }
 
 function pathOrRoot(value: string | undefined): string {
-  return value && !value.startsWith("--") ? requirePath(value, "<command> [path]") : "/my-files";
+  return value ? requirePath(value, "<command> [path]") : "/my-files";
 }
 
 function intFlag(flag: string): number | undefined {
@@ -177,38 +177,70 @@ const COMMAND_FLAGS: Record<string, string> = {
   index: "", approvals: "", approve: "", deny: "", doctor: "--config=", init: "--config= --write",
   "setup-claude-desktop": "--config= --sync-path= --write",
 };
+// How many arguments each command takes besides flags. Not listed: commands that take a list (bulk-move, bulk-trash,
+// photo download/upload) and groups whose unknown subcommand run() reports.
+const COMMAND_ARGS: Record<string, number> = {
+  "auth status": 0, "auth logout": 0, version: 0, list: 1, info: 1, read: 1, tree: 1, search: 1, mkdir: 1, upload: 2, download: 2,
+  rename: 2, move: 2, delete: 1, copy: 2, restore: 1,
+  "share status": 1, "share audit": 1, "share invite": 3, "share revoke": 2, "share remove-all": 1, "share set-url": 1,
+  "share remove-url": 1, "share leave": 1,
+  trash: 1, "trash list": 0, "trash ls": 0, "trash empty": 0, "sync-plan": 2, usage: 1, duplicates: 1, checkup: 1, undo: 1,
+  "invitation list": 0, "invitation ls": 0, "invitation accept": 1, "invitation reject": 1,
+  "album list": 0, "album ls": 0, "album create": 1, "album update": 1, "album delete": 1, "album photos": 1,
+  "album add-photo": 2, "album remove-photo": 2, "photo timeline": 0,
+  "index status": 0, "index clear": 0, approvals: 0, approve: 1, deny: 1, doctor: 0, init: 0, "setup-claude-desktop": 0,
+};
 /** Anything starting with "-", and a word behind a typographic dash (what autocorrect makes of "--password"). */
 const LOOKS_LIKE_FLAG = /^-|^[\p{Pd}\u2212]+[a-z][a-z0-9-]*$/iu;
 
 /**
- * Why these arguments are refused, or undefined. Flags are matched as whole arguments, so anything else that looks like one
- * (a typo, "-password", "--password=x") would be ignored and the command would run without it. Nothing from a refused
- * argument is repeated: it may hold a password.
+ * The command and its arguments in order (`words`, wherever the flags and their values stand among them), or why the
+ * arguments are refused. Flags are matched as whole arguments, so anything else that looks like one (a typo, "-password",
+ * "--password=x") would be ignored and the command would run without it; so would an argument too many ("password x").
+ * Nothing from a refused argument is repeated: it may hold a password.
  */
-export function flagProblem(argv: string[]): string | undefined {
+function scanArgs(argv: string[]): { words: string[]; problem?: string } {
+  const words = argv.filter((a) => a !== "--json");
+  const refuse = (problem: string) => ({ words, problem });
   const joined = argv.findIndex((a) => a.startsWith("--") && a.includes("="));
   if (joined !== -1) {
-    return `Argument ${joined + 1} uses the --flag=value form, which is not supported. Write the flag and its value as two arguments: --flag value. Nothing was done.`;
+    return refuse(`Argument ${joined + 1} uses the --flag=value form, which is not supported. Write the flag and its value as two arguments: --flag value. Nothing was done.`);
   }
-  const [cmd, sub] = argv.filter((a) => a !== "--json");
-  if (cmd === undefined || cmd === "--help" || cmd === "-h") return undefined;
-  if (LOOKS_LIKE_FLAG.test(cmd)) return "The command must come before its flags (see proton-drive-cli --help). Nothing was done.";
+  const [cmd, sub] = words;
+  if (cmd === undefined || cmd === "--help" || cmd === "-h") return { words };
+  if (LOOKS_LIKE_FLAG.test(cmd)) return refuse("The command must come before its flags (see proton-drive-cli --help). Nothing was done.");
   const key = [`${cmd} ${sub}`, cmd].find((k) => Object.hasOwn(COMMAND_FLAGS, k));
-  if (key === undefined) return undefined; // an unknown command is reported by run()
+  if (key === undefined) return { words }; // an unknown command is reported by run()
   const flags = COMMAND_FLAGS[key].split(" ").filter(Boolean);
+  const at: number[] = []; // positions of the words in argv
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--json" || !LOOKS_LIKE_FLAG.test(a)) continue;
+    if (a === "--json") continue;
+    if (!LOOKS_LIKE_FLAG.test(a)) { at.push(i); continue; }
     if (flags.includes(a)) continue;
     if (flags.includes(`${a}=`)) {
-      // Its value is skipped, whatever it starts with; a missing one is reported by getFlag.
-      if (argv[i + 1] && !argv[i + 1].startsWith("--")) i++;
+      // Its value is skipped, whatever it starts with; a missing or empty one is reported by getFlag.
+      if (argv[i + 1] !== undefined && !argv[i + 1].startsWith("--")) i++;
       continue;
     }
     const known = [...flags.map((f) => f.replace("=", "")), "--json"].join(", ");
-    return `Argument ${i + 1} is not a flag of '${key}' (its flags: ${known}). Nothing was done.`;
+    return refuse(`Argument ${i + 1} is not a flag of '${key}' (its flags: ${known}). Nothing was done.`);
   }
-  return undefined;
+  const found = at.map((i) => argv[i]);
+  const form = [`${found[0]} ${found[1]}`, found[0]].find((k) => Object.hasOwn(COMMAND_ARGS, k));
+  if (form !== undefined) {
+    const max = COMMAND_ARGS[form];
+    const extra = at[form.split(" ").length + max];
+    if (extra !== undefined) {
+      return refuse(`Argument ${extra + 1} is one too many: '${form}' takes ${max ? `at most ${max}` : "none"} besides its flags (flags start with --). Nothing was done.`);
+    }
+  }
+  return { words: found };
+}
+
+/** Why these arguments are refused, or undefined. */
+export function flagProblem(argv: string[]): string | undefined {
+  return scanArgs(argv).problem;
 }
 
 function getFlag(flag: string): string | undefined {
@@ -417,11 +449,10 @@ function setupClaudeDesktop() {
 }
 
 async function run() {
-  // Strip --json from positional parsing
-  const positional = args.filter((a) => a !== "--json");
-  const [cmd, sub, ...rest] = positional;
+  // Flags and their values are not positional, so their place among the arguments does not matter.
+  const { words, problem } = scanArgs(args);
+  const [cmd, sub, ...rest] = words;
 
-  const problem = flagProblem(args);
   if (problem) {
     console.error(problem);
     process.exit(1);
@@ -516,12 +547,12 @@ async function run() {
       break;
 
     case "tree":
-      print(await driveTree(drive, { path: sub && !sub.startsWith("--") ? sub : undefined, ...numFlags("depth", "limit"), foldersOnly: args.includes("--folders-only") || undefined, refresh: args.includes("--refresh") || undefined }));
+      print(await driveTree(drive, { path: sub || undefined, ...numFlags("depth", "limit"), foldersOnly: args.includes("--folders-only") || undefined, refresh: args.includes("--refresh") || undefined }));
       break;
 
     case "search":
       print(await driveSearch(drive, {
-        path: sub && !sub.startsWith("--") ? sub : undefined,
+        path: sub || undefined,
         query: getFlag("--query"), glob: getFlag("--glob"),
         type: getFlag("--type"), mediaType: getFlag("--media-type"),
         extensions: getFlag("--ext")?.split(","),
@@ -625,7 +656,7 @@ async function run() {
 
     case "delete": {
       const delUid = getFlag("--uid");
-      const delPath = delUid && (!sub || sub.startsWith("--")) ? undefined : requirePath(sub, "delete <path>|--uid <uid> --confirm");
+      const delPath = delUid && !sub ? undefined : requirePath(sub, "delete <path>|--uid <uid> --confirm");
       const delLabel = delPath ?? `uid ${delUid}`;
       // Before --confirm is asked for: a path outside the trash is never offered for confirmation.
       if (delPath !== undefined) validateTrashPath(delPath);
@@ -742,9 +773,8 @@ async function run() {
 
     case "undo": {
       const roots = parseRemoteRoots(process.env.PROTON_DRIVE_REMOTE_ROOTS);
-      const id = sub && !sub.startsWith("--") ? sub : rest.find((r) => !r.startsWith("--"));
       process.exitCode = await undoCommand(drive, await openUndoJournal(drive), {
-        list: args.includes("--list"), id, confirm: args.includes("--confirm"), json: jsonMode,
+        list: args.includes("--list"), id: sub, confirm: args.includes("--confirm"), json: jsonMode,
         isPathAllowed: roots ? (p) => pathInRoots(p, roots, true) : undefined,
       }, process);
       break;
@@ -783,7 +813,7 @@ async function run() {
 
     case "bulk-move": {
       const dst = requirePath(sub, "bulk-move <dst-folder> <src>... [--confirm]");
-      const srcs = validateRemotePathList(rest.filter((r) => !r.startsWith("--")), "sources");
+      const srcs = validateRemotePathList(rest, "sources");
       const plan = planBulkMove(srcs, dst, await loadListing(drive, foldersToList(srcs, dst)));
       if (!args.includes("--confirm") || plan.problems.length) {
         print({ applied: false, ...plan });
@@ -797,7 +827,7 @@ async function run() {
     }
 
     case "bulk-trash": {
-      const paths = validateRemotePathList([sub, ...rest].filter((r) => r !== undefined && !r.startsWith("--")), "paths");
+      const paths = validateRemotePathList(sub === undefined ? rest : [sub, ...rest], "paths");
       const plan = planBulkTrash(paths, await loadListing(drive, foldersToList(paths)));
       if (!args.includes("--confirm") || plan.problems.length) {
         print({ applied: false, ...plan });
@@ -812,7 +842,7 @@ async function run() {
 
     case "restore": {
       const restoreUid = getFlag("--uid");
-      const restorePath = restoreUid && (!sub || sub.startsWith("--")) ? undefined : requirePath(sub, "restore <path>|--uid <uid>");
+      const restorePath = restoreUid && !sub ? undefined : requirePath(sub, "restore <path>|--uid <uid>");
       await drive.restore(restorePath, restoreUid);
       console.log("Restored.");
       break;
@@ -911,20 +941,14 @@ async function run() {
       break;
 
     case "photo": {
-      // Strip --conflict <value> out of a variadic positional list.
-      const conflictFlagIdx = rest.indexOf("--conflict");
-      const positionals = (conflictFlagIdx === -1
-        ? rest
-        : [...rest.slice(0, conflictFlagIdx), ...rest.slice(conflictFlagIdx + 2)]
-      ).filter((x) => x !== "--confirm" && x !== "--load-details");
       const conflictRaw = getFlag("--conflict") ?? "skip";
 
       if (sub === "timeline") {
         print(await drive.photoTimeline(args.includes("--load-details")));
       } else if (sub === "download") {
-        if (positionals.length < 2) { console.error("Usage: photo download <photo>... <local-folder> [--conflict X]"); process.exit(1); return; }
-        const localFolder = positionals[positionals.length - 1];
-        const photoPaths = positionals.slice(0, -1).map((p) => requirePath(p, "photo download <photo>... <local-folder>"));
+        if (rest.length < 2) { console.error("Usage: photo download <photo>... <local-folder> [--conflict X]"); process.exit(1); return; }
+        const localFolder = rest[rest.length - 1];
+        const photoPaths = rest.slice(0, -1).map((p) => requirePath(p, "photo download <photo>... <local-folder>"));
         let localFolderValidated: string;
         try { localFolderValidated = validateDownloadTarget(localFolder, photoPaths); }
         catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); return; }
@@ -938,9 +962,9 @@ async function run() {
         }
         print(await drive.photoDownload(photoPaths, localFolderValidated, conflictRaw as PhotoDownloadConflictStrategy));
       } else if (sub === "upload") {
-        if (positionals.length === 0) { console.error("Usage: photo upload <local>... [--conflict X]"); process.exit(1); return; }
+        if (rest.length === 0) { console.error("Usage: photo upload <local>... [--conflict X]"); process.exit(1); return; }
         const localPaths: string[] = [];
-        for (const p of positionals) {
+        for (const p of rest) {
           try { localPaths.push(validateLocalPath(p, { scan: true, upload: true })); }
           catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); return; }
         }

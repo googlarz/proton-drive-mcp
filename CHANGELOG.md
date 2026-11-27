@@ -7,6 +7,7 @@
 - A path ending in an escaped slash (`/trash/x\/`, an item named `x/`) is no longer shortened to `/trash/x\`, which names a sibling called `x\`: a delete or restore by path or uid could act on that sibling.
 - The check that refuses same-named trashed items now covers every trash path, names ending in `\` included.
 - `proton-drive-cli` accepts only each command's own flags, plus `--json`. Unknown or misspelled flags, single or typographic dashes, the `--flag=value` form and empty flag values are refused before any CLI call, without repeating them. They were ignored, so `share set-url <path> --pasword ...` or `--password=...` created a link without a password. A script that passes a flag a command does not take (for example `restore ... --confirm`) now fails.
+- `proton-drive-cli` refuses an argument more than the command takes before any `proton-drive` call, without repeating it. Extra arguments used to be ignored, so `share set-url <path> password x` made an unprotected link. Flags written before the arguments are now handled like flags after them: `delete --uid <uid> <path>` keeps the path cross-check, and `tree --refresh <path>` lists that path.
 - Folder walks (usage, tree, search, checkup, cleanup) no longer shorten a path ending in an escaped slash, so a folder named `x/` is not read, or cleaned up, as its sibling `x\`.
 - A link password or expiration starting with `-` is no longer repeated in the error message.
 

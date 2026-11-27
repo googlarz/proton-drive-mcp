@@ -254,7 +254,8 @@ describe("permanent delete: only items inside the trash", () => {
       const flags = block.match(/--[a-z][a-z0-9-]*/g) ?? [];
       for (const flag of flags) {
         assert.equal(flagProblem([...words, flag]), undefined, `${words.join(" ")} ${flag}`);
-        assert.equal(flagProblem([...words, "/x", flag, "v", "--json"]), undefined, `${words.join(" ")} /x ${flag}`);
+        // "v" is an extra argument after a flag that takes no value; only the flag itself is checked here.
+        assert.doesNotMatch(flagProblem([...words, "/x", flag, "v", "--json"]) ?? "", /is not a flag/, `${words.join(" ")} /x ${flag}`);
         checked++;
       }
     }
@@ -264,7 +265,8 @@ describe("permanent delete: only items inside the trash", () => {
   it("terminal CLI: every example in the README is accepted", () => {
     const examples = readFileSync(join(ROOT, "README.md"), "utf8").split("\n")
       .map((l) => l.trim()).filter((l) => l.startsWith("proton-drive-cli "))
-      .map((l) => l.replace(/\s+#.*$/, "").replace(/[[\]]/g, " ").split(/\s+/).slice(1).filter(Boolean));
+      // Split as a shell would: a quoted string or $(...) is part of one argument.
+      .map((l) => l.replace(/\s+[#|]\s.*$/, "").replace(/[[\]]/g, " ").match(/(?:"[^"]*"|\$\([^)]*\)|[^\s"])+/g).slice(1));
     assert.ok(examples.length > 20, String(examples.length));
     for (const args of examples) assert.equal(flagProblem(args), undefined, args.join(" "));
   });
@@ -277,6 +279,89 @@ describe("permanent delete: only items inside the trash", () => {
       ["album", "create", "2026 \u2013 Summer"], ["approve", "K7Q2-M9XD"], ["undo", "--confirm", "K7Q2-M9XD"],
       ["bulk-move", "/my-files/B", "/my-files/a", "--confirm"], ["--json", "list", "/my-files"], ["--help"], ["-h"], [],
     ]) assert.equal(flagProblem(args), undefined, args.join(" "));
+  });
+
+  it("terminal CLI: an extra argument is refused before any CLI call, without repeating it", async () => {
+    for (const args of [
+      ["share", "set-url", "/my-files/a", "password", "s3cretValue"],
+      ["share", "set-url", "/my-files/a", "--role", "viewer", "s3cretValue"],
+      ["share", "set-url", "/my-files/a", ""],
+      ["share", "invite", "/my-files/a", "bob@pm.me", "viewer", "s3cretValue"],
+      ["share", "remove-all", "/my-files/a", "s3cretValue", "--confirm"],
+      ["delete", "/trash/a", "s3cretValue", "--confirm"],
+      ["delete", "--uid", "u1", "/trash/a", "s3cretValue", "--confirm"],
+      ["trash", "/my-files/a", "s3cretValue"],
+      ["trash", "empty", "s3cretValue", "--confirm"],
+      ["trash", "list", "s3cretValue"],
+      ["restore", "/trash/a", "s3cretValue"],
+      ["tree", "--refresh", "/my-files", "s3cretValue"],
+      ["list", "/my-files", "s3cretValue"],
+      ["upload", "./x", "/my-files", "s3cretValue"],
+      ["move", "/my-files/a", "/my-files/b", "s3cretValue"],
+      ["undo", "K7Q2-M9XD", "s3cretValue", "--confirm"],
+      ["auth", "logout", "s3cretValue"],
+      ["album", "delete", "/albums/a", "s3cretValue", "--confirm"],
+      ["photo", "timeline", "s3cretValue"],
+      ["index", "clear", "s3cretValue"],
+      ["approvals", "s3cretValue"],
+      ["init", "s3cretValue", "--write"],
+    ]) {
+      const r = await runCli(args);
+      assert.notEqual(r.code, 0, args.join(" "));
+      assert.match(r.stderr, /is one too many/, args.join(" "));
+      assert.doesNotMatch(r.stderr + r.stdout, /s3cretValue/);
+      assert.deepEqual(r.allCalls, [], args.join(" "));
+    }
+  });
+
+  // Each command's argument count in the help text must pass; one more must not, unless it takes a list.
+  it("terminal CLI: the argument count of every command in the help text is enforced", async () => {
+    const help = (await runCli(["--help"])).stdout;
+    let checked = 0;
+    for (const line of help.slice(help.indexOf("Commands:"), help.indexOf("\nFlags:")).split("\n")) {
+      if (!/^  \S/.test(line)) continue;
+      const usage = line.trim().split(/ {2,}|(?<=\]) (?=[A-Z])/)[0].replace(/\|--uid <uid>/, "").replace(/\[--[^\]]*\]|--\S+/g, "");
+      const parts = usage.split(/\s+/).filter(Boolean);
+      const words = parts.filter((w) => /^[a-z][a-z-]*$/.test(w));
+      const given = [...words, ...parts.slice(words.length).map(() => "/x")];
+      assert.equal(flagProblem(given), undefined, line);
+      const extra = flagProblem([...given, "/y"]);
+      if (usage.includes("...")) assert.equal(extra, undefined, line);
+      else assert.match(extra ?? "", /is one too many/, line);
+      checked++;
+    }
+    assert.ok(checked > 45, String(checked));
+  });
+
+  it("terminal CLI: flags before the arguments do not change what the command acts on", async () => {
+    const sent = async (args) => {
+      const r = await runCli(args);
+      assert.equal(r.code, 0, `${args.join(" ")}: ${r.stderr}`);
+      return r.calls;
+    };
+    for (const [misordered, ordered] of [
+      [["tree", "--refresh", "/my-files/a"], ["tree", "/my-files/a", "--refresh"]],
+      [["search", "--query", "-draft", "/my-files/a"], ["search", "/my-files/a", "--query", "-draft"]],
+      [["usage", "--top", "3", "/my-files/a"], ["usage", "/my-files/a", "--top", "3"]],
+      [["share", "set-url", "--role", "viewer", "--password", "pw", "/my-files/a"], ["share", "set-url", "/my-files/a", "--role", "viewer", "--password", "pw"]],
+      [["delete", "--confirm", "/trash/old.txt"], ["delete", "/trash/old.txt", "--confirm"]],
+      [["share", "remove-all", "--confirm", "/my-files/a"], ["share", "remove-all", "/my-files/a", "--confirm"]],
+      [["copy", "--name", "b", "/my-files/a", "/my-files/d"], ["copy", "/my-files/a", "/my-files/d", "--name", "b"]],
+    ]) assert.deepEqual(await sent(misordered), await sent(ordered), misordered.join(" "));
+  });
+
+  it("terminal CLI: delete --uid before the path keeps the path cross-check", async () => {
+    // The path is checked: one outside the trash is refused, not ignored in favour of the uid.
+    const r = await runCli(["delete", "--uid", "u1", "/my-files/a", "--confirm"]);
+    assert.notEqual(r.code, 0);
+    assert.deepEqual(r.calls, []);
+  });
+
+  it("terminal CLI: an empty value before the path is still reported as a missing value", async () => {
+    const r = await runCli(["share", "set-url", "--password", "", "/my-files/a"]);
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /--password requires a value/);
+    assert.deepEqual(r.calls, []);
   });
 
   it("terminal CLI: a trash path is still deleted with --confirm", async () => {

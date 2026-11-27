@@ -306,7 +306,7 @@ The default config location is per OS (macOS `~/Library/Application Support/Clau
 proton-drive-cli <command> [args]
 ```
 
-Each command accepts only its own flags (see `proton-drive-cli --help`), plus `--json`. Anything else that looks like a flag, including a typo, a single dash or `--flag=value`, is refused before the `proton-drive` CLI is run.
+Each command accepts only its own flags (see `proton-drive-cli --help`), plus `--json`. Anything else that looks like a flag, including a typo, a single dash or `--flag=value`, is refused before the `proton-drive` CLI is run, and so is an argument more than the command takes. Flags may stand before or after the arguments.
 
 ### Auth & info
 
