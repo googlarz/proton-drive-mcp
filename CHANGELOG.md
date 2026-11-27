@@ -13,6 +13,9 @@
 ### Documentation
 - `THREAT_MODEL.md`: an item trashed between the last listing and the `empty-trash` command is deleted without having been shown.
 
+- A link password or expiration starting with `-` is no longer repeated in the error message.
+- Validating a path with a very long run of slashes no longer takes quadratic time.
+
 ## 1.13.0 — 2026-11-27
 
 ### Added
