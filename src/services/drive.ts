@@ -15,7 +15,7 @@ import type {
 } from "../types/index.js";
 import { runDrive as defaultRunDrive, runDriveRaw as defaultRunDriveRaw, type RunOptions } from "../utils/subprocess.js";
 import { DriveCliError, DriveNotAuthenticatedError, DriveParseError } from "../utils/errors.js";
-import { validateName } from "../utils/validation.js";
+import { validateName, validateTrashPath } from "../utils/validation.js";
 import { invalidatePath } from "./walk.js";
 
 // A trashed item shows up in the trash listings, so cached trash walks go stale too.
@@ -494,10 +494,12 @@ export class DriveService {
   }
 
   // `filesystem delete` permanently deletes — but only items already inside
-  // /trash or /photos-trash (the CLI rejects live paths). No --confirm flag
-  // exists on the CLI side; our own confirmed-gate lives in the MCP layer.
+  // /trash or /photos-trash (checked here; the CLI rejects live paths too). No
+  // --confirm flag exists on the CLI side; our own confirmed-gate lives in the MCP layer.
   async delete(remotePath?: string, uid?: string): Promise<void> {
-    const target = await this.resolveTrashTarget(remotePath, uid);
+    if (remotePath !== undefined) validateTrashPath(remotePath);
+    // Checked again after resolving: a uid takes its path from the listed name, which another client may have set to "..".
+    const target = validateTrashPath(await this.resolveTrashTarget(remotePath, uid));
     try { assertItemsOk(await this.run(["filesystem", "delete", target]), "Delete"); } finally { invalidatePath(target); }
   }
 

@@ -22,4 +22,5 @@ const exec = (file, args, options, callback) => {
   return { kill() {} };
 };
 
-await main({ dialog: { platform: process.env.FAKE_PLATFORM ?? "darwin", exec } });
+const elapsedMs = process.env.FAKE_ELAPSED_MS === undefined ? undefined : Number(process.env.FAKE_ELAPSED_MS);
+await main({ dialog: { platform: process.env.FAKE_PLATFORM ?? "darwin", exec, elapsedMs } });

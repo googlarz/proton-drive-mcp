@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Security
+- Permanent delete (`drive_delete` and `proton-drive-cli delete`) now refuses by itself any path that is not strictly inside `/trash/` or `/photos-trash/`, before anyone is asked and before any CLI command. Until now this was left to the CLI.
+
+### Changed
+- `drive_empty_trash` in `model` approval mode with `confirmed: true` now lists the trash first, as the other modes do: a listing that fails or returns no output stops the call, and an empty trash is reported as already empty.
+- `drive_empty_trash` returns `itemCount`, and the audit entry's `approval` field records it as `items` (all approval modes) next to the operation hash.
+- `drive_auth_status` returns `cliVersionWarning` when the CLI version is untested or unreadable, so clients that hide stderr show it too.
+
+### Documentation
+- `THREAT_MODEL.md`: an item trashed between the last listing and the `empty-trash` command is deleted without having been shown.
+
 ## 1.13.0 — 2026-11-27
 
 ### Added

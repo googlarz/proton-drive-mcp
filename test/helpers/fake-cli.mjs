@@ -33,6 +33,7 @@
 //   FAKE_PIDFILE      hang mode appends {role,pid,argv0} lines (child + grandchild)
 //   FAKE_CLI_VERSION  version text override for `version` (default: CLI 0.8.0 / SDK 0.21.0 text; set verbatim, e.g. "garbage")
 //   FAKE_HANG_VERSION 1 = `version` obeys FAKE_MODE (hang); otherwise it always prints version text
+//   FAKE_VERSION_BROKEN  fail | hang: `version` alone exits 1 or never answers; other commands follow FAKE_MODE
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
@@ -58,14 +59,17 @@ function hang() {
   setInterval(() => {}, 1000);
 }
 
-if (isVersion && process.env.FAKE_HANG_VERSION !== "1") {
+const brokenVersion = isVersion ? process.env.FAKE_VERSION_BROKEN : undefined;
+if (brokenVersion === "fail") { process.stderr.write("boom\n"); process.exit(1); }
+
+if (isVersion && !brokenVersion && process.env.FAKE_HANG_VERSION !== "1") {
   process.stdout.write(process.env.FAKE_CLI_VERSION ?? "Proton Drive CLI cli-drive@0.8.0+abc\nProton Drive SDK js@0.21.0+abc\n");
   process.exit(0);
 }
 
 const payload = process.env.FAKE_STDOUT ?? "[]";
 
-switch (mode) {
+switch (brokenVersion === "hang" ? "hang" : mode) {
   case "json": {
     const ms = Number(process.env.FAKE_SLEEP_MS ?? 0);
     // Without FAKE_STDOUT the trash holds one item: an empty one is never asked about or emptied.

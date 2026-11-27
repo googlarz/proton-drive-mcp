@@ -82,6 +82,8 @@ If no channel exists, the call is refused.
 
 **`strict`** (`PROTON_DRIVE_APPROVAL=strict`) puts every tool that changes Drive or the account behind the gate, including the ungated set above. Use it with sensitive data. An unknown value of the variable is treated as `strict`.
 
+**Emptying the trash: a race that cannot be closed.** After the approval, `drive_empty_trash` lists `/trash` again and refuses if anything changed. The CLI's `empty-trash` names no items, so something trashed between that second listing and the CLI call (by another device, another client, or a concurrent call) is permanently deleted although nobody was shown it. In `model` mode with `confirmed: true` the server lists the trash once, right before emptying it, only to record the count and a digest; nobody is shown that list, and the window starts at whatever listing the person did see. The item count and digest in the audit entry describe the listing, not what the CLI actually deleted.
+
 **`model`** (`PROTON_DRIVE_APPROVAL=model`) is an opt-out that restores the 1.10.1 behaviour: the assistant's own `confirmed: true` is enough, and an eliciting client is asked only when a call would otherwise be refused (and by the bulk tools). A person who declines such a question has the last word: the call is refused as declined, and from then on that tool asks the person again even with `confirmed: true`, until they accept or the server restarts. No person has to approve in this mode; the server prints a warning at startup. It exists for unattended jobs where no person is present. Combine it with `PROTON_DRIVE_REMOTE_ROOTS` and the audit log.
 
 The other controls still apply, and are checked before any approval is asked:

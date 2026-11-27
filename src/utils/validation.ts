@@ -35,6 +35,17 @@ export function validateRemotePath(path: unknown): string {
   return p.length > 1 ? p.replace(/\/+$/, "") || "/" : p;
 }
 
+// Permanent delete: only an item strictly inside a trash root may be named. The CLI refuses live paths too, but a
+// mistake there cannot be undone, so it is not relied on. Names may hold an escaped slash ("a\/b").
+export function validateTrashPath(path: unknown): string {
+  const p = validateRemotePath(path);
+  const inside = p.match(/^\/(?:trash|photos-trash)\/(.+)$/s)?.[1];
+  if (inside === undefined || inside.split(/(?<!\\)\//).includes("")) {
+    throw new Error(`Permanent delete only accepts an item inside /trash/ or /photos-trash/, not ${p}. Nothing was deleted. Trash the item with drive_trash first, then pass its trash path or uid from drive_list_trash.`);
+  }
+  return p;
+}
+
 // Explicit path list for bulk tools: non-empty, capped, every entry a valid remote path.
 export function validateRemotePathList(value: unknown, label: string, max = 200): string[] {
   if (!Array.isArray(value) || value.length === 0) throw new Error(`${label} must be a non-empty array of paths`);

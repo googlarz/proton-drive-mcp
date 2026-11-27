@@ -40,7 +40,7 @@ import { CHECKUP_FINDINGS, type CheckupFinding, type CheckupFindingSummary, type
 import { openUndoJournal, type JournalOpen } from "./services/undoRecord.js";
 import { planUndo, applyUndo, UndoError, type UndoDrive, type UndoPlanResult } from "./services/undo.js";
 import { parseRemoteRoots, pathInRoots } from "./utils/remoteroots.js";
-import { validateRemotePath, validateRemotePathList, validateLocalPath, validateDownloadTarget, validateEmail, validateMessage, validateName, validateFlagValue } from "./utils/validation.js";
+import { validateRemotePath, validateRemotePathList, validateLocalPath, validateDownloadTarget, validateEmail, validateMessage, validateName, validateFlagValue, validateTrashPath } from "./utils/validation.js";
 
 const drive = new DriveService();
 const args = process.argv.slice(2);
@@ -568,6 +568,8 @@ async function run() {
       const delUid = getFlag("--uid");
       const delPath = delUid && (!sub || sub.startsWith("--")) ? undefined : requirePath(sub, "delete <path>|--uid <uid> --confirm");
       const delLabel = delPath ?? `uid ${delUid}`;
+      // Before --confirm is asked for: a path outside the trash is never offered for confirmation.
+      if (delPath !== undefined) validateTrashPath(delPath);
       if (!args.includes("--confirm")) {
         console.error(`This permanently deletes an item already in trash: ${delLabel}\nPass --confirm to proceed.`);
         process.exit(1);
