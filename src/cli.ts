@@ -162,7 +162,8 @@ function requireEmail(value: string): string {
 function getFlag(flag: string): string | undefined {
   const idx = args.indexOf(flag);
   if (idx === -1) return undefined;
-  if (idx + 1 >= args.length || args[idx + 1].startsWith("--")) {
+  // An empty value counts as missing: `--password "$UNSET"` must not make an unprotected link.
+  if (!args[idx + 1] || args[idx + 1].startsWith("--")) {
     console.error(`${flag} requires a value`);
     process.exit(1);
   }
@@ -367,6 +368,14 @@ async function run() {
   // Strip --json from positional parsing
   const positional = args.filter((a) => a !== "--json");
   const [cmd, sub, ...rest] = positional;
+
+  // Flags are matched as whole arguments, so `--password=x` would be ignored and the command would run without it.
+  // Nothing from the argument is echoed: it may hold a password.
+  const joined = args.findIndex((a) => a.startsWith("--") && a.includes("="));
+  if (joined !== -1) {
+    console.error(`Argument ${joined + 1} uses the --flag=value form, which is not supported. Write the flag and its value as two arguments: --flag value. Nothing was done.`);
+    process.exit(1);
+  }
 
   // Invoked with no arguments: start the MCP server.
   // This supports Glama/Docker environments that run `node dist/cli.js` with no args.

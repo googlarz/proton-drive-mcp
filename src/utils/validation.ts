@@ -5,6 +5,7 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // Control chars: 0x00-0x1F, DEL (0x7F), Unicode separators U+2028 and U+2029.
 const CONTROL_RE = new RegExp("[\\x00-\\x1f\\x7f\\u2028\\u2029]");
+export const hasControlChars = (text: string): boolean => CONTROL_RE.test(text);
 
 // Tool arguments arrive as untyped JSON. Coercing with String(x) let an array
 // like ["/my-files"] pass as a path; reject anything that is not a string.
@@ -32,19 +33,21 @@ export function validateRemotePath(path: unknown): string {
   if (!p.startsWith("/")) throw new Error(`remote path must be absolute (start with '/'): ${p}`);
   // "/a/b/" and "/a/b" are the same node; a trailing slash only confuses the
   // dirname/basename splitting done by mkdir/move and is echoed back verbatim.
+  // An escaped slash is part of the name: "/trash/x\/" is the item "x/", while "/trash/x\" is its sibling "x\".
   // A loop, not /\/+$/: that regex backtracks quadratically on long runs of '/'.
   let end = p.length;
-  while (end > 1 && p[end - 1] === "/") end--;
+  while (end > 1 && p[end - 1] === "/" && p[end - 2] !== "\\") end--;
   return p.slice(0, end);
 }
 
-// Permanent delete: only an item strictly inside a trash root may be named. The CLI refuses live paths too, but a
-// mistake there cannot be undone, so it is not relied on. Names may hold an escaped slash ("a\/b").
+// Permanent delete: exactly one item directly under a trash root may be named. The CLI refuses live paths too, but a
+// mistake there cannot be undone, so it is not relied on. A "/" in the name must be escaped ("a\/b"); further down the
+// trash, items cannot be told apart from same-named ones, so nested paths are refused.
 export function validateTrashPath(path: unknown): string {
   const p = validateRemotePath(path);
-  const inside = p.match(/^\/(?:trash|photos-trash)\/(.+)$/s)?.[1];
-  if (inside === undefined || inside.split(/(?<!\\)\//).includes("")) {
-    throw new Error(`Permanent delete only accepts an item inside /trash/ or /photos-trash/, not ${p}. Nothing was deleted. Trash the item with drive_trash first, then pass its trash path or uid from drive_list_trash.`);
+  const name = p.match(/^\/(?:trash|photos-trash)\/(.+)$/s)?.[1];
+  if (name === undefined || /(?<!\\)\//.test(name)) {
+    throw new Error(`Permanent delete only accepts one item directly under /trash/ or /photos-trash/, not ${p}. Nothing was deleted. Pass the trash path or uid of the item as drive_list_trash shows it (drive_trash an item first if it is not in the trash).`);
   }
   return p;
 }

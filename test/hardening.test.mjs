@@ -4,25 +4,26 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 
-import { validateTrashPath } from "../dist/utils/validation.js";
+import { validateRemotePath, validateTrashPath } from "../dist/utils/validation.js";
 import { DriveService } from "../dist/services/drive.js";
 import { makeSandbox, fakeEnv, nonVersionCalls, startServer, DIST_CLI } from "./helpers/mcp-client.mjs";
 import { withServer, text } from "./helpers/approval-harness.mjs";
 
 const INSIDE = [
-  "/trash/a.txt", "/photos-trash/p.jpg", "/trash/folder/file.txt", "/trash/a\\/b", "/trash/..hidden", "/trash/trailing space ",
-  "/photos-trash/IMG 1.jpg",
+  "/trash/a.txt", "/photos-trash/p.jpg", "/trash/a\\/b", "/trash/x\\", "/trash/x\\/", "/photos-trash/a\\/b\\/", "/trash/..hidden",
+  "/trash/trailing space ", "/photos-trash/IMG 1.jpg",
 ];
 const OUTSIDE = [
+  "/trash/folder/file.txt", "/photos-trash/folder/p.jpg", "/trash/a\\/b/c", "/trash/x\\//y",
   "/trash", "/trash/", "/trash//", "/photos-trash", "/photos-trash/", "/trashfoo", "/trashfoo/x", "/trash-old/x", "/photos-trashx/x",
   "//trash/x", "/trash//x", "/trash/x//y", "trash/x", "./trash/x", "photos-trash/x", "/Trash/x", " /trash/x",
   "/my-files/x", "/my-files/trash/x", "/photos/p.jpg", "/albums/Trip", "/", "",
   "/trash/..", "/trash/../my-files/x", "/trash/x/../../my-files/y", "/trash/./x", "/my-files/../trash/x", "/photos-trash/..",
 ];
-const REFUSED = /only accepts an item inside \/trash\/ or \/photos-trash\/|must not contain '\.' or '\.\.'|must be absolute|must not be empty/;
+const REFUSED = /only accepts one item directly under \/trash\/ or \/photos-trash\/|must not contain '\.' or '\.\.'|must be absolute|must not be empty/;
 
 describe("permanent delete: only items inside the trash", () => {
-  it("accepts items strictly inside /trash/ or /photos-trash/", () => {
+  it("accepts one item directly under /trash/ or /photos-trash/", () => {
     for (const p of INSIDE) assert.equal(validateTrashPath(p), p, p);
     assert.equal(validateTrashPath("/trash/folder/"), "/trash/folder");
   });
@@ -58,6 +59,65 @@ describe("permanent delete: only items inside the trash", () => {
     assert.deepEqual(calls.at(-1), ["filesystem", "delete", "/trash/a\\/b"]);
     await drive.delete("/trash/a\\/b");
     assert.deepEqual(calls.at(-1), ["filesystem", "delete", "/trash/a\\/b"]);
+  });
+
+  it("an escaped trailing slash belongs to the name; only unescaped ones are stripped", () => {
+    for (const [given, kept] of [["/trash/x\\/", "/trash/x\\/"], ["/trash/x\\///", "/trash/x\\/"], ["/my-files/x\\/", "/my-files/x\\/"], ["/my-files/a//", "/my-files/a"], ["/trash/x\\", "/trash/x\\"]]) {
+      assert.equal(validateRemotePath(given), kept, given);
+    }
+  });
+
+  // "x/" and "x\" are different items: neither may be taken for the other.
+  const SIBLINGS = [{ name: "x/", uid: "slash", type: "folder" }, { name: "x\\", uid: "backslash", type: "folder" }];
+  const service = (listing) => {
+    const calls = [];
+    return { calls, drive: new DriveService(async (args) => { calls.push(args); return args[1] === "list" ? listing : []; }) };
+  };
+
+  for (const root of ["trash", "photos-trash"]) {
+    it(`/${root}: a name ending in a slash or a backslash is deleted as itself`, async () => {
+      for (const name of ["x\\/", "x\\"]) {
+        const { calls, drive } = service(SIBLINGS);
+        await drive.delete(`/${root}/${name}`);
+        assert.deepEqual(calls.map((c) => c.slice(0, 3)), [["filesystem", "list", `/${root}`], ["filesystem", "delete", `/${root}/${name}`]]);
+      }
+    });
+
+    it(`/${root}: duplicates are refused for every name, however the path is written`, async () => {
+      for (const [name, path] of [["x\\", `/${root}/x\\`], ["x/", `/${root}/x\\/`], ["x/", `/${root}/x\\//`], ["a.txt", `/${root}/a.txt/`], ["a\\b", `/${root}/a\\b`]]) {
+        const { calls, drive } = service([{ name, uid: "u1", type: "file" }, { name, uid: "u2", type: "file" }]);
+        await assert.rejects(drive.delete(path), /2 trashed items share the path/, path);
+        assert.deepEqual(calls.filter((c) => c[1] !== "list"), [], path);
+      }
+    });
+  }
+
+  it("by uid, a name ending in an escaped slash does not turn into its sibling", async () => {
+    for (const [uid, path] of [["slash", "/trash/x\\/"], ["backslash", "/trash/x\\"]]) {
+      const { calls, drive } = service(SIBLINGS);
+      await drive.delete(undefined, uid);
+      assert.deepEqual(calls.at(-1), ["filesystem", "delete", path]);
+      await drive.delete(path, uid);
+      assert.deepEqual(calls.at(-1), ["filesystem", "delete", path]);
+    }
+  });
+
+  it("drive_delete passes an escaped trailing slash through to the CLI", () =>
+    withServer({ approval: "model", caps: {}, env: { FAKE_STDOUT: JSON.stringify(SIBLINGS) } }, async (ctx) => {
+      for (const args of [{ path: "/trash/x\\/" }, { uid: "slash" }]) {
+        const r = await ctx.call("drive_delete", { ...args, confirmed: true });
+        assert.ok(!r.isError, text(r));
+        assert.deepEqual(nonVersionCalls(ctx.sb.argvLog).at(-1).slice(0, 3), ["filesystem", "delete", "/trash/x\\/"]);
+      }
+    }));
+
+  it("by uid, a name with a control character: says what to do instead, deletes nothing", async () => {
+    for (const name of ["a\tb", "a\nb", "a b"]) {
+      const { calls, drive } = service([{ name, uid: "u1", type: "file" }]);
+      await assert.rejects(drive.delete(undefined, "u1"), (e) => /uid u1 has a tab, line break or other control character/.test(e.message)
+        && /Proton Drive web or desktop app/.test(e.message) && /drive_empty_trash/.test(e.message) && !e.message.includes(name));
+      assert.deepEqual(calls.filter((c) => c[1] !== "list"), []);
+    }
   });
 
   // Nobody is asked about a path that can never be deleted, in any mode, whatever `confirmed` says.
@@ -106,6 +166,39 @@ describe("permanent delete: only items inside the trash", () => {
       assert.doesNotMatch(r.stderr, /Pass --confirm/);
       assert.deepEqual(r.calls, []);
     }
+  });
+
+  it("terminal CLI: --flag=value is refused before any CLI call, without repeating the value", async () => {
+    for (const args of [
+      ["share", "set-url", "/my-files/a", "--password=s3cretValue", "--confirm"],
+      ["share", "set-url", "/my-files/a", "--expiration=s3cretValue", "--confirm"],
+      ["share", "set-url", "/my-files/a", "--role=s3cretValue"],
+      ["share", "invite", "/my-files/a", "someone@example.com", "--message=s3cretValue", "--confirm"],
+      ["delete", "/trash/a", "--uid=s3cretValue", "--confirm"],
+      ["trash", "empty", "--confirm=s3cretValue"],
+    ]) {
+      const r = await runCli(args);
+      assert.notEqual(r.code, 0, args.join(" "));
+      assert.match(r.stderr, /--flag=value form, which is not supported/);
+      assert.doesNotMatch(r.stderr + r.stdout, /s3cretValue/);
+      assert.deepEqual(r.calls, []);
+    }
+  });
+
+  it("terminal CLI: an empty value is refused, not dropped", async () => {
+    for (const flag of ["--password", "--expiration", "--role"]) {
+      const r = await runCli(["share", "set-url", "/my-files/a", flag, "", "--confirm"]);
+      assert.notEqual(r.code, 0, flag);
+      assert.match(r.stderr, new RegExp(`${flag} requires a value`));
+      assert.deepEqual(r.calls, []);
+    }
+  });
+
+  it("terminal CLI: a separate value, '=' included, still reaches the CLI", async () => {
+    const r = await runCli(["share", "set-url", "/my-files/a", "--role", "viewer", "--password", "a=b", "--confirm"]);
+    assert.equal(r.code, 0, r.stderr);
+    const sent = r.calls.at(-1);
+    assert.equal(sent[sent.indexOf("--password") + 1], "a=b");
   });
 
   it("terminal CLI: a trash path is still deleted with --confirm", async () => {

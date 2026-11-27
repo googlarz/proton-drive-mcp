@@ -15,7 +15,7 @@ import type {
 } from "../types/index.js";
 import { runDrive as defaultRunDrive, runDriveRaw as defaultRunDriveRaw, type RunOptions } from "../utils/subprocess.js";
 import { DriveCliError, DriveNotAuthenticatedError, DriveParseError } from "../utils/errors.js";
-import { validateName, validateTrashPath } from "../utils/validation.js";
+import { hasControlChars, validateName, validateTrashPath } from "../utils/validation.js";
 import { invalidatePath } from "./walk.js";
 
 // A trashed item shows up in the trash listings, so cached trash walks go stale too.
@@ -500,9 +500,15 @@ export class DriveService {
   // /trash or /photos-trash (checked here; the CLI rejects live paths too). No
   // --confirm flag exists on the CLI side; our own confirmed-gate lives in the MCP layer.
   async delete(remotePath?: string, uid?: string): Promise<void> {
-    if (remotePath !== undefined) validateTrashPath(remotePath);
+    // The normalised path is what gets the duplicate check, so it is the same string the CLI receives.
+    const path = remotePath === undefined ? undefined : validateTrashPath(remotePath);
+    const resolved = await this.resolveTrashTarget(path, uid);
+    // Only reachable by uid: a path argument with such characters was refused above.
+    if (hasControlChars(resolved)) {
+      throw new Error(`The trashed item with uid ${uid} has a tab, line break or other control character in its name, so it cannot be deleted on its own here. Nothing was deleted. Delete it in the Proton Drive web or desktop app, or empty the whole trash (drive_empty_trash), which permanently deletes everything in /trash.`);
+    }
     // Checked again after resolving: a uid takes its path from the listed name, which another client may have set to "..".
-    const target = validateTrashPath(await this.resolveTrashTarget(remotePath, uid));
+    const target = validateTrashPath(resolved);
     try { assertItemsOk(await this.run(["filesystem", "delete", target]), "Delete"); } finally { invalidatePath(target); }
   }
 
@@ -720,7 +726,8 @@ export class DriveService {
   // same name in between is not detected.
   async resolveTrashTarget(remotePath?: string, uid?: string): Promise<string> {
     if (!remotePath && !uid) throw new Error("Provide path or uid (from drive_list_trash).");
-    const root = remotePath?.match(/^\/(trash|photos-trash)\/(?:[^/\\]|\\.)+$/)?.[1];
+    // Any path under a trash root is looked up, whatever its name holds (a trailing "\" included).
+    const root = remotePath?.match(/^\/(trash|photos-trash)\//)?.[1];
     if (!uid && !root) return remotePath as string;
     const trashed = await this.list(`/${root ?? "trash"}`, { includeUid: true });
     let target = remotePath as string;

@@ -131,6 +131,7 @@ Limits that path checks cannot close: checks go by name, so a renamed copy of a 
 - **A compromised machine or client.** Whoever controls them controls the session.
 - **Prompt injection that stays within the allowed tools.** Read-only mode and folder roots limit the damage; they cannot make a model ignore a malicious file.
 - **Data you send to the model provider.** See your provider's privacy policy.
+- **Folder names ending in a backslash.** In a path, a `/` that is part of a name is written `\/`, and a backslash itself cannot be escaped (the CLI treats only `\/` specially). So the path of `child` inside a folder named `a\` is `.../a\/child`, which reads as one item named `a/child` next to that folder. A tool given such a path can fail, or act on an item of that name if one exists, changes included. Rename the folder in the Proton Drive app before working inside it. Not fixed in this server.
 - **Changes in the official CLI.** This project is tested against CLI 0.8.0 and, for most operations, 0.9.0 (see the README).
 - **No independent security audit** has been done. The code is open for review.
 

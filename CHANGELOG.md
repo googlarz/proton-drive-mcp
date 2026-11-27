@@ -3,18 +3,23 @@
 ## Unreleased
 
 ### Security
-- Permanent delete (`drive_delete` and `proton-drive-cli delete`) now refuses by itself any path that is not strictly inside `/trash/` or `/photos-trash/`, before anyone is asked and before any CLI command. Until now this was left to the CLI.
+- Permanent delete (`drive_delete` and `proton-drive-cli delete`) now takes exactly one item directly under `/trash/` or `/photos-trash/`. Any other path, nested trash paths included, is refused before anyone is asked and before any CLI command. Until now this was left to the CLI.
+- A path ending in an escaped slash (`/trash/x\/`, an item named `x/`) is no longer shortened to `/trash/x\`, which names a sibling called `x\`: a delete or restore by path or uid could act on that sibling.
+- The check that refuses same-named trashed items now covers every trash path, names ending in `\` included.
+- `proton-drive-cli` refuses the `--flag=value` form and empty flag values before any CLI call. Both were ignored, so `share set-url <path> --password=... --confirm` created a link without a password.
+- A link password or expiration starting with `-` is no longer repeated in the error message.
 
 ### Changed
 - `drive_empty_trash` in `model` approval mode with `confirmed: true` now lists the trash first, as the other modes do: a listing that fails or returns no output stops the call, and an empty trash is reported as already empty.
 - `drive_empty_trash` returns `itemCount`, and the audit entry's `approval` field records it as `items` (all approval modes) next to the operation hash.
 - `drive_auth_status` returns `cliVersionWarning` when the CLI version is untested or unreadable, so clients that hide stderr show it too.
 
-### Documentation
-- `THREAT_MODEL.md`: an item trashed between the last listing and the `empty-trash` command is deleted without having been shown.
-
-- A link password or expiration starting with `-` is no longer repeated in the error message.
+### Fixed
+- Deleting by uid a trashed item with a tab, line break or other control character in its name now says why it cannot be done here and what to do instead.
 - Validating a path with a very long run of slashes no longer takes quadratic time.
+
+### Documentation
+- `THREAT_MODEL.md`: an item trashed between the last listing and the `empty-trash` command is deleted without having been shown; the path of an item inside a folder whose name ends in `\` reads as a different name.
 
 ## 1.13.0 — 2026-11-27
 
