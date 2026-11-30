@@ -18,6 +18,7 @@ import { basename } from "node:path";
 import {
   DriveService,
   joinRemote,
+  splitRemotePath,
   type FileConflictStrategy,
   type FolderConflictStrategy,
   type FileDownloadConflictStrategy,
@@ -35,7 +36,7 @@ import {
   DriveParseError,
   NeedsConfirmationError,
 } from "./utils/errors.js";
-import { validateRemotePath, validateRemotePathList, validateLocalPath, validateDownloadTarget, validateEmail, validateMessage, validateName, validateFlagValue } from "./utils/validation.js";
+import { validateRemotePath, validateRemotePathList, validateLocalPath, validateDownloadTarget, validateEmail, validateMessage, validateName, validateFlagValue, validateTrashPath } from "./utils/validation.js";
 import { logger } from "./utils/logger.js";
 import { cliCompatWarning } from "./utils/cliVersion.js";
 import { driveSearch, driveTree } from "./services/find.js";
@@ -145,6 +146,8 @@ const fieldsOf = (o: Record<string, FieldValue | undefined>): Record<string, Fie
   Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as Record<string, FieldValue>;
 /** "outward" when something ends up in /shared-with-me, else the given default. */
 const effectFor = (dflt: Effect, paths: string[]): Effect => (paths.some(underShared) ? "outward" : dflt);
+/** drive_auth_status waits no longer than this for `proton-drive version`. */
+const VERSION_CHECK_TIMEOUT_MS = 5_000;
 /** Trash: items from the photo timeline cannot be undone, so the approval must not say they can. */
 const trashEffect = (paths: string[]): Effect => effectFor(paths.some(underPhotos) ? "reversible-no-undo" : "reversible", paths);
 
@@ -461,7 +464,7 @@ const TOOLS = [
   {
     name: "drive_delete",
     description:
-      "Permanently delete a file or folder already in the Proton Drive trash — irreversible. The CLI only accepts items inside /trash or /photos-trash, so drive_trash first, then pass the trash path (or uid from drive_list_trash). If several trashed items share the name, this refuses and lists their uids: the CLI can only address trashed items by name, so use the Proton Drive web or desktop app for that. Requires confirmed=true; show the exact path to the user first.",
+      "Permanently delete a file or folder already in the Proton Drive trash — irreversible. Takes one item directly under /trash/ or /photos-trash/ (not a path further down), so drive_trash first, then pass the trash path (or uid from drive_list_trash). If several trashed items share the name, this refuses and lists their uids: the CLI can only address trashed items by name, so use the Proton Drive web or desktop app for that. Requires confirmed=true; show the exact path to the user first.",
     annotations: { destructiveHint: true },
     inputSchema: {
       type: "object",
@@ -1525,9 +1528,10 @@ export function rootsRefusal(name: string, a: Record<string, unknown>, roots: st
 }
 
 function resultingPaths(name: string, a: Record<string, unknown>): string[] {
-  const base = (p: string) => p.slice(p.lastIndexOf("/") + 1); // validated paths have no trailing slash
-  const join = (dir: string, leaf: string) => `${dir === "/" ? "" : dir}/${leaf}`;
-  const parentOf = (p: string) => p.slice(0, p.lastIndexOf("/")) || "/";
+  // Escape-aware: a validated path may end in an escaped slash ("/a/x\\/" is the item "x/").
+  const base = (p: string) => splitRemotePath(p).name;
+  const join = joinRemote;
+  const parentOf = (p: string) => splitRemotePath(p).parent;
   if (name === "drive_move") return [validateRemotePath(a.destinationPath)];
   if (name === "drive_rename") return [join(parentOf(validateRemotePath(a.path)), validateName(a.newName))];
   if (name === "drive_copy") {
@@ -1563,7 +1567,8 @@ const GetPromptLooseSchema = GetPromptRequestSchema.extend({
 
 export interface MainOptions {
   /** Test seam for the native dialog. Only code that imports main() can set it: no environment variable, flag or setting does. */
-  dialog?: { platform: NodeJS.Platform; exec: DialogExec };
+  /** `elapsedMs` stands in for the time the tool call has already taken, which sizes the dialog's timeout. */
+  dialog?: { platform: NodeJS.Platform; exec: DialogExec; elapsedMs?: number };
 }
 
 export async function main(options: MainOptions = {}) {
@@ -1673,7 +1678,8 @@ export async function main(options: MainOptions = {}) {
   const clientGone = new AbortController();
   const nativeDialog = nativeDialogEnabled(process.env, options.dialog?.platform ?? process.platform)
     ? async (text: string, signal?: AbortSignal) => {
-        const seconds = dialogTimeoutSeconds(process.env, Date.now() - (callContext.getStore()?.startedAt ?? Date.now()));
+        const elapsed = options.dialog?.elapsedMs ?? Date.now() - (callContext.getStore()?.startedAt ?? Date.now());
+        const seconds = dialogTimeoutSeconds(process.env, elapsed);
         if (seconds === null) return "error" as const; // too late in the call to ask on screen: the terminal route
         return askMacDialog(text, { seconds, signal: signal ? AbortSignal.any([signal, clientGone.signal]) : clientGone.signal, exec: options.dialog?.exec });
       }
@@ -1825,6 +1831,11 @@ export async function main(options: MainOptions = {}) {
       }
     }
 
+    // Permanent delete names trash items only; any other path is refused before anyone is asked.
+    if (name === "drive_delete" && a.path !== undefined) {
+      try { validateTrashPath(a.path); } catch (err) { return handleError(err); }
+    }
+
     // The user declined this tool earlier (model mode): the assistant's confirmed=true no longer speaks for them.
     if (apMode === "model" && a.confirmed === true && humanDeclined.has(name) && !ASKS_ITSELF.has(name) && canElicit()) {
       const no = modelAnswer(name, await askApproval(`${name} needs your approval. You declined it earlier.\n${describeArgs(a)}`));
@@ -1846,9 +1857,15 @@ export async function main(options: MainOptions = {}) {
       switch (name) {
         case "drive_auth_status":
           {
-            const status = await drive.authStatus();
+            // Desktop users never see the startup stderr line, so the version warning is returned here too. Best effort:
+            // a check that fails or is slow only leaves it out.
+            const [status, cliVersionWarning] = await Promise.all([
+              drive.authStatus(),
+              runDriveRaw(["version"], { timeoutMs: VERSION_CHECK_TIMEOUT_MS }).then(cliCompatWarning, () => undefined),
+            ]);
             return ok({
               ...status,
+              ...(cliVersionWarning ? { cliVersionWarning } : {}),
               approvalMode: apMode,
               ...(approvalHint ? { approvalHint } : {}),
               ...(status.authenticated ? {} : { signInHint: new DriveNotAuthenticatedError(signInCommand()).message }),
@@ -2345,27 +2362,32 @@ export async function main(options: MainOptions = {}) {
               "Use drive_list_trash first to show the user what will be deleted, then ask for confirmation."
             );
           }
-          const listed = apMode !== "model" || askModel ? await emptyTrashOperation() : undefined;
-          if (listed?.fields.itemCount === 0) return ok({ message: "Trash is already empty. Nothing was deleted." });
+          // Listed in every mode (a failed listing stops here), so the result and the audit entry say what was there.
+          const listed = await emptyTrashOperation();
+          const itemCount = listed.fields.itemCount as number;
+          if (itemCount === 0) return ok({ message: "Trash is already empty. Nothing was deleted." });
+          // Whether this server shows the list to a person (in model mode with confirmed=true it does not).
+          const shown = apMode !== "model" || askModel;
           // Never approved on a partial list: what cannot be recorded in full is refused.
-          if (listed && terminalSummary(listed).length > MAX_SUMMARY_CHARS) {
-            return refuse("approval_unavailable", `drive_empty_trash was not run: the trash holds ${listed.fields.itemCount} items, too many to list for approval. Nothing was deleted. Tell the user to empty it in the Proton Drive web or desktop app, or to delete items first (drive_delete).`);
+          if (shown && terminalSummary(listed).length > MAX_SUMMARY_CHARS) {
+            return refuse("approval_unavailable", `drive_empty_trash was not run: the trash holds ${itemCount} items, too many to list for approval. Nothing was deleted. Tell the user to empty it in the Proton Drive web or desktop app, or to delete items first (drive_delete).`);
           }
-          const op: Operation = listed ?? { tool: name, effect: "irreversible", fields: {} };
-          if (listed && askModel) {
+          if (askModel) {
             const no = modelAnswer(name, await askApproval(approvalSummary(listed)));
             if (no) return no;
             note.approval = { channel: "model", op: opHash(listed).slice(0, 16) };
           } else {
-            const denied = await requireApproval(op, true);
+            const denied = await requireApproval(listed, true);
             if (denied) return denied;
           }
+          if (note.approval) note.approval.items = itemCount;
           // The approval covers exactly the listed items: list again and compare.
-          if (listed && opHash(await emptyTrashOperation()) !== opHash(listed)) {
+          if (shown && opHash(await emptyTrashOperation()) !== opHash(listed)) {
             return refuse("approval_changed", "drive_empty_trash not applied, nothing deleted: the trash changed after the user approved the list. Call drive_empty_trash again to ask about the current contents.");
           }
-          await drive.emptyTrash(listed?.fields.itemCount as number | undefined);
-          return ok({ message: "Trash emptied." });
+          // Model mode keeps the full limit: a large trashed folder counts as one item and must not be cut off mid-delete.
+          await drive.emptyTrash(apMode === "model" ? undefined : itemCount);
+          return ok({ message: "Trash emptied.", itemCount });
         }
 
         case "drive_copy": {

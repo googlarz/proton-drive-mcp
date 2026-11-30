@@ -15,7 +15,7 @@ import type {
 } from "../types/index.js";
 import { runDrive as defaultRunDrive, runDriveRaw as defaultRunDriveRaw, type RunOptions } from "../utils/subprocess.js";
 import { DriveCliError, DriveNotAuthenticatedError, DriveParseError } from "../utils/errors.js";
-import { validateName } from "../utils/validation.js";
+import { hasControlChars, validateName, validateTrashPath } from "../utils/validation.js";
 import { invalidatePath } from "./walk.js";
 
 // A trashed item shows up in the trash listings, so cached trash walks go stale too.
@@ -65,6 +65,9 @@ function unwrapResult(value: unknown, fallback = ""): string {
 // every path-based tool (info, download, move, rename, delete, ...) fail
 // with "Node not found", while the correctly escaped form ("/parent/raw\/slash")
 // resolves. list() must escape names before building the path it returns.
+//
+// Backslashes are deliberately not escaped: the CLI's splitPathSegments treats
+// only "\/" as an escape, so a doubled backslash would name a different node.
 function escapeNameForPath(name: string): string {
   return name.replace(/\//g, "\\/");
 }
@@ -494,10 +497,18 @@ export class DriveService {
   }
 
   // `filesystem delete` permanently deletes — but only items already inside
-  // /trash or /photos-trash (the CLI rejects live paths). No --confirm flag
-  // exists on the CLI side; our own confirmed-gate lives in the MCP layer.
+  // /trash or /photos-trash (checked here; the CLI rejects live paths too). No
+  // --confirm flag exists on the CLI side; our own confirmed-gate lives in the MCP layer.
   async delete(remotePath?: string, uid?: string): Promise<void> {
-    const target = await this.resolveTrashTarget(remotePath, uid);
+    // The normalised path is what gets the duplicate check, so it is the same string the CLI receives.
+    const path = remotePath === undefined ? undefined : validateTrashPath(remotePath);
+    const resolved = await this.resolveTrashTarget(path, uid, true);
+    // Only reachable by uid: a path argument with such characters was refused above.
+    if (hasControlChars(resolved)) {
+      throw new Error(`The trashed item with uid ${uid} has a tab, line break or other control character in its name, so it cannot be deleted on its own here. Nothing was deleted. Delete it in the Proton Drive web or desktop app, or empty the whole trash (drive_empty_trash), which permanently deletes everything in /trash.`);
+    }
+    // Checked again after resolving: a uid takes its path from the listed name, which another client may have set to "..".
+    const target = validateTrashPath(resolved);
     try { assertItemsOk(await this.run(["filesystem", "delete", target]), "Delete"); } finally { invalidatePath(target); }
   }
 
@@ -713,9 +724,12 @@ export class DriveService {
   // photos, where a same-named pair is easy to end up with.
   // The lookup and the CLI call are two steps, so an item trashed under the
   // same name in between is not detected.
-  async resolveTrashTarget(remotePath?: string, uid?: string): Promise<string> {
+  // `mustBeListed` (permanent delete): a listing that does not show the item, empty or missing ones included, proves
+  // nothing about uniqueness. Restore does not ask for it: it can be undone, and the CLI rejects what it cannot find.
+  async resolveTrashTarget(remotePath?: string, uid?: string, mustBeListed = false): Promise<string> {
     if (!remotePath && !uid) throw new Error("Provide path or uid (from drive_list_trash).");
-    const root = remotePath?.match(/^\/(trash|photos-trash)\/(?:[^/\\]|\\.)+$/)?.[1];
+    // Any path under a trash root is looked up, whatever its name holds (a trailing "\" included).
+    const root = remotePath?.match(/^\/(trash|photos-trash)\//)?.[1];
     if (!uid && !root) return remotePath as string;
     const trashed = await this.list(`/${root ?? "trash"}`, { includeUid: true });
     let target = remotePath as string;
@@ -735,6 +749,9 @@ export class DriveService {
         "The proton-drive CLI can only address trashed items by name, so it would act on an arbitrary one — refusing. " +
         "Restore or delete the intended item in the Proton Drive web or desktop app instead.",
       );
+    }
+    if (mustBeListed && matches.length === 0) {
+      throw new Error(`The listing of /${root ?? "trash"} does not show ${target}, so it cannot be checked that exactly one item would be deleted. Nothing was deleted. List the trash again and pass the path or uid as it is shown there.`);
     }
     return target;
   }

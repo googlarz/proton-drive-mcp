@@ -2,6 +2,7 @@ import type { DriveService } from "./drive.js";
 import { DriveNotAuthenticatedError } from "../utils/errors.js";
 import { callContext } from "../utils/subprocess.js";
 import { logger } from "../utils/logger.js";
+import { stripTrailingSlashes } from "../utils/validation.js";
 import { Semaphore } from "../utils/semaphore.js";
 import { indexEnabled, indexMaxAgeMs, folderMaxAgeMs, readIndex, writeIndex, deleteIndex, INDEX_VERSION, MAX_ENTRIES, type IndexEntry, type IndexFile } from "./walkIndex.js";
 
@@ -171,13 +172,6 @@ export function parentPath(path: string): string {
 }
 
 const isUnder = (path: string, ancestor: string) => ancestor === "/" || path === ancestor || path.startsWith(ancestor + "/");
-/** Strip trailing slashes with a plain loop (a `/\/+$/` regex is flagged as polynomial on uncontrolled input). */
-function normalizeRoot(p: string): string {
-  if (p.length <= 1) return p;
-  let end = p.length;
-  while (end > 0 && p[end - 1] === "/") end--;
-  return end === 0 ? "/" : p.slice(0, end);
-}
 const byPath = (a: WalkNode, b: WalkNode) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.uid < b.uid ? -1 : a.uid > b.uid ? 1 : 0);
 
 /** A folder at the depth limit that we would have listed had the limit been higher. */
@@ -859,7 +853,7 @@ async function diskLookup(svc: DriveService, p: WalkParams, signal: AbortSignal 
  * walks are also saved to disk and served stale-while-revalidate in a new process.
  */
 export async function walkTree(svc: DriveService, rootPath: string, opts: WalkOptions = {}): Promise<WalkResult> {
-  const root = normalizeRoot(rootPath);
+  const root = stripTrailingSlashes(rootPath);
   const maxDepth = opts.maxDepth === undefined ? undefined : Math.max(1, Math.floor(opts.maxDepth));
   const maxCalls = Math.max(1, Math.floor(opts.maxCalls ?? DEFAULT_MAX_CALLS));
   const concurrency = Math.min(MAX_CONCURRENCY, Math.max(1, Math.floor(opts.concurrency ?? defaultConcurrency())));
@@ -1009,7 +1003,7 @@ function invalidateEntry(e: IndexEntry, p: string): IndexEntry | undefined {
 
 /** Called after the server itself writes at `path`: cached walks that contain it go, the saved index loses only what the write touched. */
 export function invalidatePath(path: string): void {
-  const p = normalizeRoot(path);
+  const p = stripTrailingSlashes(path);
   const related = (root: string) => isUnder(root, p) || isUnder(p, root);
   invalidationSeq++;
   for (const [k, e] of cache) if (related(e.root)) cache.delete(k);

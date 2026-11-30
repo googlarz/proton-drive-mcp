@@ -27,9 +27,12 @@ const MAX_BATCH_TIMEOUT_MS = 10 * 60_000;
 export interface RunOptions {
   /** How many items the command touches, when the arguments do not say. */
   items?: number;
+  /** A shorter limit than the command's default, for a check that must not hold up its caller. */
+  timeoutMs?: number;
 }
 
 export function timeoutFor(args: string[], opts: RunOptions = {}): number {
+  if (opts.timeoutMs !== undefined) return opts.timeoutMs;
   // args[0] is the group (e.g. "filesystem"), args[1] is the subcommand
   if (args[0] === "filesystem" && args[1] === "empty-trash") {
     return opts.items === undefined ? MAX_BATCH_TIMEOUT_MS : Math.min(MAX_BATCH_TIMEOUT_MS, 2 * DEFAULT_TIMEOUT_MS + PER_ITEM_TIMEOUT_MS * opts.items);
@@ -519,9 +522,9 @@ export async function runDrive(args: string[], opts?: RunOptions): Promise<unkno
 
 // Some CLI commands (namely `version`) ignore --json entirely and always
 // print plain text. This runs without appending --json and returns raw stdout.
-export async function runDriveRaw(args: string[]): Promise<string> {
+export async function runDriveRaw(args: string[], opts?: RunOptions): Promise<string> {
   try {
-    const { stdout, stderr } = await execCliWithRetry(args, args);
+    const { stdout, stderr } = await execCliWithRetry(args, args, opts);
     if (!stdout.trim() && stderr && stderr.trim() && isAuthError(stderr)) {
       throw new DriveNotAuthenticatedError(signInCommand());
     }

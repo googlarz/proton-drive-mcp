@@ -436,6 +436,19 @@ describe("server wiring (injected runner)", { concurrency: 4 }, () => {
     assert.ok(seconds >= 10 && seconds <= 43, String(seconds));
   }));
 
+  it("less than 20 s of the call left: no dialog, the terminal route, nothing changes", () => withDialogServer({ env: { FAKE_ELAPSED_MS: "25001" } }, async (c) => {
+    const r = await c.call(...EMPTY);
+    assert.equal(r.isError, true);
+    assert.match(text(r), /proton-drive-cli approve/);
+    assert.equal(c.dialogs().length, 0);
+    assert.equal(c.changes().length, 0);
+  }));
+
+  it("exactly 20 s left: the dialog is still shown, for 20 s", () => withDialogServer({ env: { FAKE_ELAPSED_MS: "25000" } }, async (c) => {
+    assert.ok(!(await c.call(...EMPTY)).isError);
+    assert.equal(c.dialogs()[0].args[3], "20");
+  }));
+
   for (const [mode, code] of [["deny", /declined/], ["gaveup", /without an answer/], ["nogui", /proton-drive-cli approve/]]) {
     it(`${mode}: nothing changes`, () => withDialogServer({ env: { FAKE_DIALOG: mode } }, async (c) => {
       const r = await c.call(...EMPTY);
@@ -464,10 +477,14 @@ describe("server wiring (injected runner)", { concurrency: 4 }, () => {
     assert.equal(c.changes().length, 0);
   }));
 
-  it("model mode: no native dialog; the old pre-prompt still asks through elicitation, unticked", async () => {
+  it("model mode: no native dialog; confirmed=true lists the trash, then empties it; the old pre-prompt still asks through elicitation, unticked", async () => {
     await withDialogServer({ approval: "model" }, async (c) => {
-      assert.ok(!(await c.call(...EMPTY)).isError);
+      const r = await c.call(...EMPTY);
+      assert.ok(!r.isError, text(r));
       assert.equal(c.dialogs().length, 0);
+      assert.equal(JSON.parse(text(r)).itemCount, 1);
+      assert.deepEqual(c.calls().map((a) => a.slice(0, 2)), [["filesystem", "list"], ["filesystem", "empty-trash"]]);
+      assert.equal(c.audit().at(-1).approval.items, 1);
     });
     await withDialogServer({ approval: "model", elicit: { action: "accept", content: { approve: true } } }, async (c) => {
       assert.ok(!(await c.call("drive_empty_trash", { confirmed: false })).isError);

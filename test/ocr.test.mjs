@@ -855,7 +855,8 @@ describe("OCR preparation and timing", () => {
   const slowToolchain = (compileMs, warmMs) => {
     const s = makeShims({ swiftc: "ok" });
     const helper = `#!${process.execPath}\nconst fs=require('fs');const argv=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(join(s.dir, "calls.jsonl"))},JSON.stringify({tool:'vision-helper',argv})+'\\n');const out=()=>process.stdout.write(JSON.stringify({engine:'vision',totalPages:1,pages:[{page:1,text:'fake vision text'}]}));if(/warm/.test(argv[0]))setTimeout(out,${warmMs});else out();`;
-    writeFileSync(join(s.dir, "swiftc"), `#!${process.execPath}\nconst fs=require('fs');const argv=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(join(s.dir, "calls.jsonl"))},JSON.stringify({tool:'swiftc',argv})+'\\n');setTimeout(()=>fs.writeFileSync(argv[argv.indexOf('-o')+1],${JSON.stringify(helper)},{mode:0o755}),${compileMs});`, { mode: 0o755 });
+    writeFileSync(join(s.dir, "swiftc"), `#!${process.execPath}\nconst fs=require('fs');const argv=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(join(s.dir, "calls.jsonl"))},JSON.stringify({tool:'swiftc',argv})+'\\n');setTimeout(()=>fs.copyFileSync(__filename+'.helper',argv[argv.indexOf('-o')+1]),${compileMs});`, { mode: 0o755 });
+    writeFileSync(join(s.dir, "swiftc.helper"), helper, { mode: 0o755 });
     return s;
   };
 

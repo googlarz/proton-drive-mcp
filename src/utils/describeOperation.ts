@@ -2,6 +2,8 @@
 // from the validated Operation; names are escaped and quoted, so they cannot add lines or pass for the server's words.
 import type { Operation } from "./approval.js";
 import { showValueStrict } from "./text.js";
+import { stripTrailingSlashes } from "./validation.js";
+import { splitRemotePath } from "../services/drive.js";
 
 export function describeOperation(op: Operation): string {
   const v = { ...op.fields, ...(op.display ?? {}) };
@@ -10,7 +12,7 @@ export function describeOperation(op: Operation): string {
   /** The last part of a path, quoted; the whole path is in the details below the sentence. */
   const name = (key: string, otherwise = "an item") => {
     const x = v[key];
-    return typeof x === "string" && x !== "" ? quote(x.replace(/\/+$/, "").split("/").pop() || x) : otherwise;
+    return typeof x === "string" && x !== "" ? quote(splitRemotePath(stripTrailingSlashes(x)).name || x) : otherwise;
   };
   const whole = (key: string, otherwise = "another folder") => (typeof v[key] === "string" && v[key] !== "" ? quote(v[key] as string) : otherwise);
   const who = (key: string, otherwise = "a person") => (typeof v[key] === "string" && v[key] !== "" ? showValueStrict(v[key]) : otherwise);

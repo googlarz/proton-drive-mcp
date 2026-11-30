@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { createApprovalStore } from "../dist/utils/approvalStore.js";
 import { ApprovalGate } from "../dist/utils/approval.js";
 import { AuditLog } from "../dist/utils/audit.js";
-import { ACCEPT, DECLINE, CANCEL, NO_APPROVE, THROWS, withServer, writeTree, text } from "./helpers/approval-harness.mjs";
+import { ACCEPT, DECLINE, CANCEL, NO_APPROVE, THROWS, withServer, writeTree, text, TRASH_A } from "./helpers/approval-harness.mjs";
 
 const execFileP = promisify(execFile);
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -152,7 +152,7 @@ describe("case 3: replay", () => {
   });
 
   it("a consumed code re-approved by the same human does not leave a second use behind", async () => {
-    await withServer({ caps: {} }, async (ctx) => {
+    await withServer({ caps: {}, env: TRASH_A }, async (ctx) => {
       const args = { path: "/trash/a.txt" };
       const code = codeOf(await ctx.call("drive_delete", args));
       store(ctx).approve(code);
@@ -195,7 +195,7 @@ describe("case 4: approval for other arguments is refused", () => {
   ];
   for (const v of VARIANTS) {
     it(`${v.tool}: approving A and calling B (one thing different) runs nothing; A still runs exactly once afterwards`, async () => {
-      await withServer({ caps: {} }, async (ctx) => {
+      await withServer({ caps: {}, env: TRASH_A }, async (ctx) => {
         const base = v.local ? { localPath: localFile(ctx.sb), remotePath: "/shared-with-me/t" } : v.base;
         const code = codeOf(await ctx.call(v.tool, base));
         assert.ok(code, "A produced a pending record");
@@ -341,7 +341,7 @@ describe("case 6: concurrency", () => {
   });
 
   it("many simultaneous calls on one approval: exactly one runs", async () => {
-    await withServer({ caps: {} }, async (ctx) => {
+    await withServer({ caps: {}, env: TRASH_A }, async (ctx) => {
       const args = { path: "/trash/a.txt" };
       store(ctx).approve(codeOf(await ctx.call("drive_delete", args)));
       const results = await Promise.all(Array.from({ length: 8 }, () => ctx.call("drive_delete", args)));
@@ -1015,7 +1015,7 @@ describe("case 14 / (g): modes", () => {
   });
 
   it("model mode is the only mode where confirmed=true authorises, and says so on stderr", async () => {
-    await withServer({ approval: "model", caps: {} }, async (ctx) => {
+    await withServer({ approval: "model", caps: {}, env: TRASH_A }, async (ctx) => {
       assert.equal((await ctx.call("drive_delete", { path: "/trash/a.txt" })).isError, true);
       assert.notEqual((await ctx.call("drive_delete", { path: "/trash/a.txt", confirmed: true })).isError, true);
       assert.match(ctx.stderr, /PROTON_DRIVE_APPROVAL=model/);
@@ -1302,7 +1302,7 @@ describe("(f) audit log", () => {
   });
 
   it("approval_required refusals and the cli-channel approval are audited and chain", async () => {
-    await withServer({ caps: {} }, async (ctx) => {
+    await withServer({ caps: {}, env: TRASH_A }, async (ctx) => {
       const args = { path: "/trash/a.txt" };
       const code = codeOf(await ctx.call("drive_delete", args));
       await ctx.call("drive_delete", args);

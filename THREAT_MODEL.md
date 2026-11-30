@@ -82,6 +82,8 @@ If no channel exists, the call is refused.
 
 **`strict`** (`PROTON_DRIVE_APPROVAL=strict`) puts every tool that changes Drive or the account behind the gate, including the ungated set above. Use it with sensitive data. An unknown value of the variable is treated as `strict`.
 
+**Emptying the trash: a race that cannot be closed.** After the approval, `drive_empty_trash` lists `/trash` again and refuses if anything changed. The CLI's `empty-trash` names no items, so something trashed between that second listing and the CLI call (by another device, another client, or a concurrent call) is permanently deleted although nobody was shown it. In `model` mode with `confirmed: true` the server lists the trash once, right before emptying it, only to record the count and a digest; nobody is shown that list, and the window starts at whatever listing the person did see. The item count and digest in the audit entry describe the listing, not what the CLI actually deleted.
+
 **`model`** (`PROTON_DRIVE_APPROVAL=model`) is an opt-out that restores the 1.10.1 behaviour: the assistant's own `confirmed: true` is enough, and an eliciting client is asked only when a call would otherwise be refused (and by the bulk tools). A person who declines such a question has the last word: the call is refused as declined, and from then on that tool asks the person again even with `confirmed: true`, until they accept or the server restarts. No person has to approve in this mode; the server prints a warning at startup. It exists for unattended jobs where no person is present. Combine it with `PROTON_DRIVE_REMOTE_ROOTS` and the audit log.
 
 The other controls still apply, and are checked before any approval is asked:
@@ -129,6 +131,7 @@ Limits that path checks cannot close: checks go by name, so a renamed copy of a 
 - **A compromised machine or client.** Whoever controls them controls the session.
 - **Prompt injection that stays within the allowed tools.** Read-only mode and folder roots limit the damage; they cannot make a model ignore a malicious file.
 - **Data you send to the model provider.** See your provider's privacy policy.
+- **Folder names ending in a backslash.** In a path, a `/` that is part of a name is written `\/`, and a backslash itself cannot be escaped (the CLI treats only `\/` specially). So the path of `child` inside a folder named `a\` is `.../a\/child`, which reads as one item named `a/child` next to that folder. A tool given such a path can fail, or act on an item of that name if one exists, changes included. Rename the folder in the Proton Drive app before working inside it. Not fixed in this server.
 - **Changes in the official CLI.** This project is tested against CLI 0.8.0 and, for most operations, 0.9.0 (see the README).
 - **No independent security audit** has been done. The code is open for review.
 

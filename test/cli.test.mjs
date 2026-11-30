@@ -41,7 +41,7 @@ describe("confirmation flags", () => {
       // find it in the list, which the shared "[]" fake CLI never returns) — force
       // it here since this test is only about the --confirm gate, not that check.
       const extra = label === "album delete" ? ["--force"] : [];
-      const r = await runCli([...args, "--confirm", ...extra]);
+      const r = await runCli([...args, "--confirm", ...extra], { env: { FAKE_TRASH_NAMES: "a.txt" } });
       assert.equal(r.code, 0, r.stderr);
       assert.ok(r.calls.length > 0);
     });
@@ -130,6 +130,49 @@ describe("argument validation", () => {
     assert.equal(r.code, 1);
     assert.match(r.stderr, /--role/);
     assert.equal(setUrlCall(r), undefined);
+  });
+
+  const PROTECTED = (extra) => ({ env: { FAKE_STDOUT: JSON.stringify({ protonInvitations: [], nonProtonInvitations: [], members: [], urlAccess: { url: "https://drive.proton.me/urls/x", role: "viewer", ...extra } }) } });
+  const PW = { customPassword: "Zx9secretQ" }, EXP = { expirationTime: "2031-01-01T00:00:00.000Z" };
+
+  for (const [label, link, args, lost] of [
+    ["a password", PW, [], /its password, which would be REMOVED/],
+    ["a password, with --role", PW, ["--role", "viewer"], /its password, which/],
+    ["an expiration", EXP, ["--role", "editor"], /its expiration \(2031-01-01T00:00:00\.000Z\), which/],
+    ["both, only the password passed", { ...PW, ...EXP }, ["--password", "newpw"], /its expiration/],
+    ["both, only the expiration passed", { ...PW, ...EXP }, ["--expiration", "2032-01-01"], /its password, which/],
+  ]) {
+    it(`share set-url refuses to drop ${label}`, async () => {
+      const r = await runCli(["share", "set-url", "/my-files/a", ...args], PROTECTED(link));
+      assert.equal(r.code, 1);
+      assert.match(r.stderr, lost);
+      assert.match(r.stderr, /Nothing was changed.*--reset-settings/);
+      assert.doesNotMatch(r.stderr + r.stdout, /Zx9secretQ|newpw/);
+      assert.equal(setUrlCall(r), undefined);
+    });
+  }
+
+  it("share set-url --reset-settings drops them on purpose and keeps the role", async () => {
+    const r = await runCli(["share", "set-url", "/my-files/a", "--reset-settings"], PROTECTED({ ...PW, ...EXP, role: "editor" }));
+    assert.equal(r.code, 0, r.stderr);
+    const a = setUrlCall(r);
+    assert.equal(a[a.indexOf("--role") + 1], "editor");
+    assert.equal(a.includes("--password") || a.includes("--expiration") || a.includes("--reset-settings"), false);
+  });
+
+  it("share set-url proceeds when everything the link has is passed again", async () => {
+    const r = await runCli(["share", "set-url", "/my-files/a", "--password", "newpw", "--expiration", "2032-01-01"], PROTECTED({ ...PW, ...EXP }));
+    assert.equal(r.code, 0, r.stderr);
+    assert.ok(setUrlCall(r).includes("--password"));
+  });
+
+  it("share set-url refuses when the existing settings cannot be read, unless --reset-settings and --role are given", async () => {
+    // "garbage" output: the status read fails
+    const refused = await runCli(["share", "set-url", "/my-files/a", "--role", "viewer"], { mode: "garbage" });
+    assert.notEqual(refused.code, 0);
+    assert.equal(setUrlCall(refused), undefined);
+    const forced = await runCli(["share", "set-url", "/my-files/a", "--role", "viewer", "--reset-settings"], { mode: "garbage" });
+    assert.deepEqual(forced.calls.map((a) => a[1]).slice(-1), ["set-url"], forced.stderr);
   });
 
   it("share set-url rejects --role admin", async () => {

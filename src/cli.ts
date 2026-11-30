@@ -40,7 +40,7 @@ import { CHECKUP_FINDINGS, type CheckupFinding, type CheckupFindingSummary, type
 import { openUndoJournal, type JournalOpen } from "./services/undoRecord.js";
 import { planUndo, applyUndo, UndoError, type UndoDrive, type UndoPlanResult } from "./services/undo.js";
 import { parseRemoteRoots, pathInRoots } from "./utils/remoteroots.js";
-import { validateRemotePath, validateRemotePathList, validateLocalPath, validateDownloadTarget, validateEmail, validateMessage, validateName, validateFlagValue } from "./utils/validation.js";
+import { validateRemotePath, validateRemotePathList, validateLocalPath, validateDownloadTarget, validateEmail, validateMessage, validateName, validateFlagValue, validateTrashPath } from "./utils/validation.js";
 
 const drive = new DriveService();
 const args = process.argv.slice(2);
@@ -78,7 +78,8 @@ Commands:
   share invite <path> <email> <role>       Invite user (viewer/editor/admin)
   share revoke <path> <email>              Revoke one user's access
   share remove-all <path> --confirm        Remove everyone's access + pending invitations
-  share set-url <path> [--role] [--password] [--expiration]  Create/update public link
+  share set-url <path> [--role] [--password] [--expiration] [--reset-settings]
+                                           Create/update public link; --reset-settings drops a password/expiration not passed again
   share remove-url <path>                  Remove public link
   share leave <path>                       Leave a folder shared with you
   copy <src> <dst-parent-folder> [--name N]  Copy file/folder into a folder (optionally under a new name)
@@ -143,7 +144,7 @@ function requirePath(value: string | undefined, usage: string): string {
 }
 
 function pathOrRoot(value: string | undefined): string {
-  return value && !value.startsWith("--") ? requirePath(value, "<command> [path]") : "/my-files";
+  return value ? requirePath(value, "<command> [path]") : "/my-files";
 }
 
 function intFlag(flag: string): number | undefined {
@@ -159,10 +160,95 @@ function requireEmail(value: string): string {
   return "" as never; // unreachable; process.exit(1) above always terminates
 }
 
+// Every flag each command takes; a trailing "=" marks one whose value is the next argument. --json is accepted everywhere.
+// A "command subcommand" key wins over the bare command.
+const COMMAND_FLAGS: Record<string, string> = {
+  auth: "", version: "", list: "", info: "--verbose", read: "--max-chars= --offset=",
+  tree: "--depth= --limit= --folders-only --refresh",
+  search: "--query= --glob= --type= --media-type= --ext= --min-size= --max-size= --after= --before= --sort= --limit= --offset= --refresh",
+  mkdir: "", upload: "--file-conflict= --folder-conflict= --skip-thumbnails --confirm", download: "--file-conflict= --folder-conflict= --confirm",
+  rename: "", move: "", delete: "--uid= --confirm", copy: "--name=", restore: "--uid=",
+  share: "", "share audit": "--refresh", "share invite": "--message=", "share remove-all": "--confirm", "share set-url": "--role= --password= --expiration= --reset-settings",
+  trash: "", "trash empty": "--confirm", "bulk-move": "--confirm", "bulk-trash": "--confirm",
+  "sync-plan": "--direction= --compare= --ignore= --limit=", usage: "--top= --older-than= --refresh",
+  duplicates: "--min-size= --verify --max-verify-bytes= --max-verify-total-bytes= --limit= --refresh",
+  checkup: "--finding= --no-sharing --refresh --limit= --offset=", undo: "--list --confirm", invitation: "",
+  album: "", "album update": "--name= --cover-photo-uid=", "album delete": "--confirm --force --save", "album photos": "--load-details",
+  photo: "", "photo timeline": "--load-details", "photo download": "--conflict= --confirm", "photo upload": "--conflict=",
+  index: "", approvals: "", approve: "", deny: "", doctor: "--config=", init: "--config= --write",
+  "setup-claude-desktop": "--config= --sync-path= --write",
+};
+// How many arguments each command takes besides flags. Not listed: commands that take a list (bulk-move, bulk-trash,
+// photo download/upload) and groups whose unknown subcommand run() reports.
+const COMMAND_ARGS: Record<string, number> = {
+  "auth status": 0, "auth logout": 0, version: 0, list: 1, info: 1, read: 1, tree: 1, search: 1, mkdir: 1, upload: 2, download: 2,
+  rename: 2, move: 2, delete: 1, copy: 2, restore: 1,
+  "share status": 1, "share audit": 1, "share invite": 3, "share revoke": 2, "share remove-all": 1, "share set-url": 1,
+  "share remove-url": 1, "share leave": 1,
+  trash: 1, "trash list": 0, "trash ls": 0, "trash empty": 0, "sync-plan": 2, usage: 1, duplicates: 1, checkup: 1, undo: 1,
+  "invitation list": 0, "invitation ls": 0, "invitation accept": 1, "invitation reject": 1,
+  "album list": 0, "album ls": 0, "album create": 1, "album update": 1, "album delete": 1, "album photos": 1,
+  "album add-photo": 2, "album remove-photo": 2, "photo timeline": 0,
+  "index status": 0, "index clear": 0, approvals: 0, approve: 1, deny: 1, doctor: 0, init: 0, "setup-claude-desktop": 0,
+};
+/** Anything starting with "-", and a word behind a typographic dash (what autocorrect makes of "--password"). */
+const LOOKS_LIKE_FLAG = /^-|^[\p{Pd}\u2212]+[a-z][a-z0-9-]*$/iu;
+
+/**
+ * The command and its arguments in order (`words`, wherever the flags and their values stand among them), or why the
+ * arguments are refused. Flags are matched as whole arguments, so anything else that looks like one (a typo, "-password",
+ * "--password=x") would be ignored and the command would run without it; so would an argument too many ("password x").
+ * Nothing from a refused argument is repeated: it may hold a password.
+ */
+function scanArgs(argv: string[]): { words: string[]; problem?: string } {
+  const words = argv.filter((a) => a !== "--json");
+  const refuse = (problem: string) => ({ words, problem });
+  const joined = argv.findIndex((a) => a.startsWith("--") && a.includes("="));
+  if (joined !== -1) {
+    return refuse(`Argument ${joined + 1} uses the --flag=value form, which is not supported. Write the flag and its value as two arguments: --flag value. Nothing was done.`);
+  }
+  const [cmd, sub] = words;
+  if (cmd === undefined || cmd === "--help" || cmd === "-h") return { words };
+  if (LOOKS_LIKE_FLAG.test(cmd)) return refuse("The command must come before its flags (see proton-drive-cli --help). Nothing was done.");
+  const key = [`${cmd} ${sub}`, cmd].find((k) => Object.hasOwn(COMMAND_FLAGS, k));
+  if (key === undefined) return { words }; // an unknown command is reported by run()
+  const flags = COMMAND_FLAGS[key].split(" ").filter(Boolean);
+  const at: number[] = []; // positions of the words in argv
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--json") continue;
+    if (!LOOKS_LIKE_FLAG.test(a)) { at.push(i); continue; }
+    if (flags.includes(a)) continue;
+    if (flags.includes(`${a}=`)) {
+      // Its value is skipped, whatever it starts with; a missing or empty one is reported by getFlag.
+      if (argv[i + 1] !== undefined && !argv[i + 1].startsWith("--")) i++;
+      continue;
+    }
+    const known = [...flags.map((f) => f.replace("=", "")), "--json"].join(", ");
+    return refuse(`Argument ${i + 1} is not a flag of '${key}' (its flags: ${known}). Nothing was done.`);
+  }
+  const found = at.map((i) => argv[i]);
+  const form = [`${found[0]} ${found[1]}`, found[0]].find((k) => Object.hasOwn(COMMAND_ARGS, k));
+  if (form !== undefined) {
+    const max = COMMAND_ARGS[form];
+    const extra = at[form.split(" ").length + max];
+    if (extra !== undefined) {
+      return refuse(`Argument ${extra + 1} is one too many: '${form}' takes ${max ? `at most ${max}` : "none"} besides its flags (flags start with --). Nothing was done.`);
+    }
+  }
+  return { words: found };
+}
+
+/** Why these arguments are refused, or undefined. */
+export function flagProblem(argv: string[]): string | undefined {
+  return scanArgs(argv).problem;
+}
+
 function getFlag(flag: string): string | undefined {
   const idx = args.indexOf(flag);
   if (idx === -1) return undefined;
-  if (idx + 1 >= args.length || args[idx + 1].startsWith("--")) {
+  // An empty value counts as missing: `--password "$UNSET"` must not make an unprotected link.
+  if (!args[idx + 1] || args[idx + 1].startsWith("--")) {
     console.error(`${flag} requires a value`);
     process.exit(1);
   }
@@ -364,9 +450,14 @@ function setupClaudeDesktop() {
 }
 
 async function run() {
-  // Strip --json from positional parsing
-  const positional = args.filter((a) => a !== "--json");
-  const [cmd, sub, ...rest] = positional;
+  // Flags and their values are not positional, so their place among the arguments does not matter.
+  const { words, problem } = scanArgs(args);
+  const [cmd, sub, ...rest] = words;
+
+  if (problem) {
+    console.error(problem);
+    process.exit(1);
+  }
 
   // Invoked with no arguments: start the MCP server.
   // This supports Glama/Docker environments that run `node dist/cli.js` with no args.
@@ -457,12 +548,12 @@ async function run() {
       break;
 
     case "tree":
-      print(await driveTree(drive, { path: sub && !sub.startsWith("--") ? sub : undefined, ...numFlags("depth", "limit"), foldersOnly: args.includes("--folders-only") || undefined, refresh: args.includes("--refresh") || undefined }));
+      print(await driveTree(drive, { path: sub || undefined, ...numFlags("depth", "limit"), foldersOnly: args.includes("--folders-only") || undefined, refresh: args.includes("--refresh") || undefined }));
       break;
 
     case "search":
       print(await driveSearch(drive, {
-        path: sub && !sub.startsWith("--") ? sub : undefined,
+        path: sub || undefined,
         query: getFlag("--query"), glob: getFlag("--glob"),
         type: getFlag("--type"), mediaType: getFlag("--media-type"),
         extensions: getFlag("--ext")?.split(","),
@@ -566,8 +657,10 @@ async function run() {
 
     case "delete": {
       const delUid = getFlag("--uid");
-      const delPath = delUid && (!sub || sub.startsWith("--")) ? undefined : requirePath(sub, "delete <path>|--uid <uid> --confirm");
+      const delPath = delUid && !sub ? undefined : requirePath(sub, "delete <path>|--uid <uid> --confirm");
       const delLabel = delPath ?? `uid ${delUid}`;
+      // Before --confirm is asked for: a path outside the trash is never offered for confirmation.
+      if (delPath !== undefined) validateTrashPath(delPath);
       if (!args.includes("--confirm")) {
         console.error(`This permanently deletes an item already in trash: ${delLabel}\nPass --confirm to proceed.`);
         process.exit(1);
@@ -617,7 +710,7 @@ async function run() {
           : `Removed all members and invitations (${removeAll.removed}) from: ${removeAllPath}`) +
           (removeAll.publicLink ? " A public link is still active — remove it with: share remove-url <path>" : ""));
       } else if (sub === "set-url") {
-        const setUrlPath = requirePath(rest[0], "share set-url <path> [--role] [--password] [--expiration]");
+        const setUrlPath = requirePath(rest[0], "share set-url <path> [--role] [--password] [--expiration] [--reset-settings]");
         const roleFlag = getFlag("--role");
         let roleRaw = roleFlag ?? "viewer";
         if (!["viewer", "editor"].includes(roleRaw)) {
@@ -628,10 +721,19 @@ async function run() {
         const rawExpiration = getFlag("--expiration");
         const password = rawPassword ? validateFlagValue(rawPassword, "password") : undefined;
         const expiration = rawExpiration ? validateFlagValue(rawExpiration, "expiration") : undefined;
-        if (roleFlag === undefined) {
+        const checkLostSettings = (!password || !expiration) && !args.includes("--reset-settings");
+        if (checkLostSettings || roleFlag === undefined) {
+          // set-url replaces the link's settings, so whatever this call omits would be silently removed.
+          const before = await drive.shareStatus(setUrlPath); // a failed read refuses too: unknown settings are not safe to overwrite
+          if (checkLostSettings) {
+            const lost = [!password && before.sharePasswordProtected ? "password" : "", !expiration && before.shareUrlExpiresAt ? `expiration (${before.shareUrlExpiresAt})` : ""].filter(Boolean);
+            if (lost.length) {
+              console.error(`share set-url refused: ${setUrlPath} already has a public link, and this call does not pass its ${lost.join(" and ")}, which would be REMOVED (set-url replaces all link settings). Nothing was changed. Pass ${lost.length > 1 ? "them" : "it"} again, or pass --reset-settings to drop ${lost.length > 1 ? "them" : "it"} on purpose.`);
+              process.exit(1);
+            }
+          }
           // An omitted role keeps the existing link's role: it is never changed silently.
-          const before = await drive.shareStatus(setUrlPath);
-          if (before.shareUrl !== undefined || before.sharePasswordProtected !== undefined) {
+          if (roleFlag === undefined && (before.shareUrl !== undefined || before.sharePasswordProtected !== undefined)) {
             if (before.shareUrlRole !== "viewer" && before.shareUrlRole !== "editor") {
               console.error("This path already has a public link whose role could not be read, so it cannot be kept. Pass --role viewer or --role editor.");
               process.exit(1);
@@ -681,9 +783,8 @@ async function run() {
 
     case "undo": {
       const roots = parseRemoteRoots(process.env.PROTON_DRIVE_REMOTE_ROOTS);
-      const id = sub && !sub.startsWith("--") ? sub : rest.find((r) => !r.startsWith("--"));
       process.exitCode = await undoCommand(drive, await openUndoJournal(drive), {
-        list: args.includes("--list"), id, confirm: args.includes("--confirm"), json: jsonMode,
+        list: args.includes("--list"), id: sub, confirm: args.includes("--confirm"), json: jsonMode,
         isPathAllowed: roots ? (p) => pathInRoots(p, roots, true) : undefined,
       }, process);
       break;
@@ -722,7 +823,7 @@ async function run() {
 
     case "bulk-move": {
       const dst = requirePath(sub, "bulk-move <dst-folder> <src>... [--confirm]");
-      const srcs = validateRemotePathList(rest.filter((r) => !r.startsWith("--")), "sources");
+      const srcs = validateRemotePathList(rest, "sources");
       const plan = planBulkMove(srcs, dst, await loadListing(drive, foldersToList(srcs, dst)));
       if (!args.includes("--confirm") || plan.problems.length) {
         print({ applied: false, ...plan });
@@ -736,7 +837,7 @@ async function run() {
     }
 
     case "bulk-trash": {
-      const paths = validateRemotePathList([sub, ...rest].filter((r) => r !== undefined && !r.startsWith("--")), "paths");
+      const paths = validateRemotePathList(sub === undefined ? rest : [sub, ...rest], "paths");
       const plan = planBulkTrash(paths, await loadListing(drive, foldersToList(paths)));
       if (!args.includes("--confirm") || plan.problems.length) {
         print({ applied: false, ...plan });
@@ -751,7 +852,7 @@ async function run() {
 
     case "restore": {
       const restoreUid = getFlag("--uid");
-      const restorePath = restoreUid && (!sub || sub.startsWith("--")) ? undefined : requirePath(sub, "restore <path>|--uid <uid>");
+      const restorePath = restoreUid && !sub ? undefined : requirePath(sub, "restore <path>|--uid <uid>");
       await drive.restore(restorePath, restoreUid);
       console.log("Restored.");
       break;
@@ -850,20 +951,14 @@ async function run() {
       break;
 
     case "photo": {
-      // Strip --conflict <value> out of a variadic positional list.
-      const conflictFlagIdx = rest.indexOf("--conflict");
-      const positionals = (conflictFlagIdx === -1
-        ? rest
-        : [...rest.slice(0, conflictFlagIdx), ...rest.slice(conflictFlagIdx + 2)]
-      ).filter((x) => x !== "--confirm" && x !== "--load-details");
       const conflictRaw = getFlag("--conflict") ?? "skip";
 
       if (sub === "timeline") {
         print(await drive.photoTimeline(args.includes("--load-details")));
       } else if (sub === "download") {
-        if (positionals.length < 2) { console.error("Usage: photo download <photo>... <local-folder> [--conflict X]"); process.exit(1); return; }
-        const localFolder = positionals[positionals.length - 1];
-        const photoPaths = positionals.slice(0, -1).map((p) => requirePath(p, "photo download <photo>... <local-folder>"));
+        if (rest.length < 2) { console.error("Usage: photo download <photo>... <local-folder> [--conflict X]"); process.exit(1); return; }
+        const localFolder = rest[rest.length - 1];
+        const photoPaths = rest.slice(0, -1).map((p) => requirePath(p, "photo download <photo>... <local-folder>"));
         let localFolderValidated: string;
         try { localFolderValidated = validateDownloadTarget(localFolder, photoPaths); }
         catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); return; }
@@ -877,9 +972,9 @@ async function run() {
         }
         print(await drive.photoDownload(photoPaths, localFolderValidated, conflictRaw as PhotoDownloadConflictStrategy));
       } else if (sub === "upload") {
-        if (positionals.length === 0) { console.error("Usage: photo upload <local>... [--conflict X]"); process.exit(1); return; }
+        if (rest.length === 0) { console.error("Usage: photo upload <local>... [--conflict X]"); process.exit(1); return; }
         const localPaths: string[] = [];
-        for (const p of positionals) {
+        for (const p of rest) {
           try { localPaths.push(validateLocalPath(p, { scan: true, upload: true })); }
           catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); return; }
         }
