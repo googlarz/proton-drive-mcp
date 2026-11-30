@@ -2385,7 +2385,8 @@ export async function main(options: MainOptions = {}) {
           if (shown && opHash(await emptyTrashOperation()) !== opHash(listed)) {
             return refuse("approval_changed", "drive_empty_trash not applied, nothing deleted: the trash changed after the user approved the list. Call drive_empty_trash again to ask about the current contents.");
           }
-          await drive.emptyTrash(itemCount);
+          // Model mode keeps the full limit: a large trashed folder counts as one item and must not be cut off mid-delete.
+          await drive.emptyTrash(apMode === "model" ? undefined : itemCount);
           return ok({ message: "Trash emptied.", itemCount });
         }
 

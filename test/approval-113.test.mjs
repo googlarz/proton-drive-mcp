@@ -100,7 +100,7 @@ describe("2: model mode, a human Decline is final", () => {
   const DEL = { path: "/trash/a.txt" };
   for (const [label, reply] of [["decline", DECLINE], ["accept with the box unticked", NO_APPROVE]]) {
     it(`${label}: declined refusal, never "call again with confirmed=true", and confirmed=true alone no longer runs it`, () =>
-      withServer({ approval: "model", replies: [reply, reply, ACCEPT] }, async (ctx) => {
+      withServer({ approval: "model", replies: [reply, reply, ACCEPT], env: { FAKE_TRASH_NAMES: "a.txt" } }, async (ctx) => {
         const first = await ctx.call("drive_delete", { ...DEL, confirmed: false });
         assert.equal(first.isError, true);
         assert.match(text(first), /declined.*Do not retry/);

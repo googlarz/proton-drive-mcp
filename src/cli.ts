@@ -78,7 +78,8 @@ Commands:
   share invite <path> <email> <role>       Invite user (viewer/editor/admin)
   share revoke <path> <email>              Revoke one user's access
   share remove-all <path> --confirm        Remove everyone's access + pending invitations
-  share set-url <path> [--role] [--password] [--expiration]  Create/update public link
+  share set-url <path> [--role] [--password] [--expiration] [--reset-settings]
+                                           Create/update public link; --reset-settings drops a password/expiration not passed again
   share remove-url <path>                  Remove public link
   share leave <path>                       Leave a folder shared with you
   copy <src> <dst-parent-folder> [--name N]  Copy file/folder into a folder (optionally under a new name)
@@ -167,7 +168,7 @@ const COMMAND_FLAGS: Record<string, string> = {
   search: "--query= --glob= --type= --media-type= --ext= --min-size= --max-size= --after= --before= --sort= --limit= --offset= --refresh",
   mkdir: "", upload: "--file-conflict= --folder-conflict= --skip-thumbnails --confirm", download: "--file-conflict= --folder-conflict= --confirm",
   rename: "", move: "", delete: "--uid= --confirm", copy: "--name=", restore: "--uid=",
-  share: "", "share audit": "--refresh", "share invite": "--message=", "share remove-all": "--confirm", "share set-url": "--role= --password= --expiration=",
+  share: "", "share audit": "--refresh", "share invite": "--message=", "share remove-all": "--confirm", "share set-url": "--role= --password= --expiration= --reset-settings",
   trash: "", "trash empty": "--confirm", "bulk-move": "--confirm", "bulk-trash": "--confirm",
   "sync-plan": "--direction= --compare= --ignore= --limit=", usage: "--top= --older-than= --refresh",
   duplicates: "--min-size= --verify --max-verify-bytes= --max-verify-total-bytes= --limit= --refresh",
@@ -709,7 +710,7 @@ async function run() {
           : `Removed all members and invitations (${removeAll.removed}) from: ${removeAllPath}`) +
           (removeAll.publicLink ? " A public link is still active — remove it with: share remove-url <path>" : ""));
       } else if (sub === "set-url") {
-        const setUrlPath = requirePath(rest[0], "share set-url <path> [--role] [--password] [--expiration]");
+        const setUrlPath = requirePath(rest[0], "share set-url <path> [--role] [--password] [--expiration] [--reset-settings]");
         const roleFlag = getFlag("--role");
         let roleRaw = roleFlag ?? "viewer";
         if (!["viewer", "editor"].includes(roleRaw)) {
@@ -720,10 +721,19 @@ async function run() {
         const rawExpiration = getFlag("--expiration");
         const password = rawPassword ? validateFlagValue(rawPassword, "password") : undefined;
         const expiration = rawExpiration ? validateFlagValue(rawExpiration, "expiration") : undefined;
-        if (roleFlag === undefined) {
+        const checkLostSettings = (!password || !expiration) && !args.includes("--reset-settings");
+        if (checkLostSettings || roleFlag === undefined) {
+          // set-url replaces the link's settings, so whatever this call omits would be silently removed.
+          const before = await drive.shareStatus(setUrlPath); // a failed read refuses too: unknown settings are not safe to overwrite
+          if (checkLostSettings) {
+            const lost = [!password && before.sharePasswordProtected ? "password" : "", !expiration && before.shareUrlExpiresAt ? `expiration (${before.shareUrlExpiresAt})` : ""].filter(Boolean);
+            if (lost.length) {
+              console.error(`share set-url refused: ${setUrlPath} already has a public link, and this call does not pass its ${lost.join(" and ")}, which would be REMOVED (set-url replaces all link settings). Nothing was changed. Pass ${lost.length > 1 ? "them" : "it"} again, or pass --reset-settings to drop ${lost.length > 1 ? "them" : "it"} on purpose.`);
+              process.exit(1);
+            }
+          }
           // An omitted role keeps the existing link's role: it is never changed silently.
-          const before = await drive.shareStatus(setUrlPath);
-          if (before.shareUrl !== undefined || before.sharePasswordProtected !== undefined) {
+          if (roleFlag === undefined && (before.shareUrl !== undefined || before.sharePasswordProtected !== undefined)) {
             if (before.shareUrlRole !== "viewer" && before.shareUrlRole !== "editor") {
               console.error("This path already has a public link whose role could not be read, so it cannot be kept. Pass --role viewer or --role editor.");
               process.exit(1);

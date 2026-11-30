@@ -8,7 +8,7 @@ import { createApprovalStore } from "../dist/utils/approvalStore.js";
 import { AuditLog } from "../dist/utils/audit.js";
 import { MUTATING_TOOL_NAMES, READ_TOOL_NAMES } from "../dist/index.js";
 import { GATED_TOOLS, requiresApproval, underShared } from "../dist/utils/approval.js";
-import { ACCEPT, DECLINE, CANCEL, NO_APPROVE, THROWS, withServer, writeTree, text } from "./helpers/approval-harness.mjs";
+import { ACCEPT, DECLINE, CANCEL, NO_APPROVE, THROWS, withServer, writeTree, text, TRASH_A } from "./helpers/approval-harness.mjs";
 import { driveSetup, file, folder, seedJournal } from "./helpers/drive-state.mjs";
 
 // ---- the gated set: one entry per way a tool can be gated -------------------------------------------------------------
@@ -27,7 +27,7 @@ const localFile = (sb) => { const p = join(sb.dir, "work", "f.txt"); writeFileSy
 /** `plan`: without confirmed=true the call is only a plan (bulk tools), so nothing is asked. */
 const GATED_CASES = [
   { tool: "drive_auth_logout", args: () => ({}) },
-  { tool: "drive_delete", args: () => ({ path: "/trash/a.txt" }) },
+  { tool: "drive_delete", args: () => ({ path: "/trash/a.txt" }), env: TRASH_A },
   { tool: "drive_empty_trash", args: () => ({}) },
   { tool: "drive_share_invite", args: () => ({ path: "/my-files/p", email: "a@example.org", role: "viewer", message: "hello" }) },
   { tool: "drive_share_revoke", args: () => ({ path: "/my-files/p", email: "a@example.org" }), env: { FAKE_STDOUT: MEMBER } },
@@ -266,7 +266,7 @@ describe("modes", () => {
   });
 
   it("model mode is the 1.10.1 behaviour: confirmed=true is enough, with a startup warning; elicitation only upgrades a refusal", async () => {
-    await withServer({ approval: "model", caps: {} }, async (ctx) => {
+    await withServer({ approval: "model", caps: {}, env: TRASH_A }, async (ctx) => {
       const refused = await ctx.call("drive_delete", { path: "/trash/a.txt", confirmed: false });
       assert.equal(refused.isError, true);
       assert.match(text(refused), /confirmed=true/);
@@ -278,7 +278,7 @@ describe("modes", () => {
       assert.equal(ctx.lastAudit().approval.channel, "model");
       assert.match(ctx.stderr, /PROTON_DRIVE_APPROVAL=model/);
     });
-    await withServer({ approval: "model", replies: [ACCEPT, DECLINE] }, async (ctx) => {
+    await withServer({ approval: "model", replies: [ACCEPT, DECLINE], env: TRASH_A }, async (ctx) => {
       const up = await ctx.call("drive_delete", { path: "/trash/a.txt", confirmed: false });
       assert.notEqual(up.isError, true);
       assert.equal(ctx.changes().length, 1);

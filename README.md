@@ -350,7 +350,8 @@ proton-drive-cli share invite /my-files/Reports bob@pm.me viewer --message "FYI"
 proton-drive-cli share revoke /my-files/Reports alice@pm.me
 proton-drive-cli share remove-all /my-files/Reports --confirm   # strip every member + pending invite
 
-# set-url replaces ALL link settings: an omitted --password or --expiration is removed, an omitted --role keeps an existing link's role (a new link is viewer)
+# set-url replaces ALL link settings: if the link has a password or expiration you do not pass again, it refuses; --reset-settings drops them on purpose.
+# An omitted --role keeps an existing link's role (a new link is viewer).
 proton-drive-cli share set-url /my-files/Reports --role viewer --expiration 2026-06-06
 proton-drive-cli share remove-url /my-files/Reports
 ```

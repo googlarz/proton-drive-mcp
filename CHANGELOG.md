@@ -10,6 +10,8 @@
 - `proton-drive-cli` refuses an argument more than the command takes before any `proton-drive` call, without repeating it. Extra arguments used to be ignored, so `share set-url <path> password x` made an unprotected link. Flags written before the arguments are now handled like flags after them: `delete --uid <uid> <path>` keeps the path cross-check, and `tree --refresh <path>` lists that path.
 - Folder walks (usage, tree, search, checkup, cleanup) no longer shorten a path ending in an escaped slash, so a folder named `x/` is not read, or cleaned up, as its sibling `x\`.
 - A link password or expiration starting with `-` is no longer repeated in the error message.
+- Permanent delete (`drive_delete` and `proton-drive-cli delete`) now requires the trash listing to show exactly one item at that path. A listing that returns no output, is empty or lacks the item is refused and nothing is deleted; until now the delete was still sent to the CLI, without the duplicate check having seen anything. `drive_restore` is unchanged: it can be undone.
+- `proton-drive-cli share set-url` no longer silently removes a link's password or expiration. As `drive_share_set_url` does, it refuses when the call does not pass what the existing link has, or when the link's settings cannot be read. The new `--reset-settings` flag drops them on purpose. A script that relied on the old behaviour needs that flag.
 
 ### Changed
 - `drive_empty_trash` in `model` approval mode with `confirmed: true` now lists the trash first, as the other modes do: a listing that fails or returns no output stops the call, and an empty trash is reported as already empty.
@@ -20,6 +22,7 @@
 - Approval summaries and the destination checks of rename, copy and bulk move split a path ending in an escaped slash at the right place.
 - Deleting by uid a trashed item with a tab, line break or other control character in its name now says why it cannot be done here and what to do instead.
 - Validating a path with a very long run of slashes no longer takes quadratic time.
+- `drive_empty_trash` in `model` approval mode keeps the 10-minute time limit. The listing added for this mode also shortened the limit to 2 minutes plus 5 seconds per top-level item, which could interrupt the deletion of a large trashed folder part way.
 
 ### Documentation
 - `THREAT_MODEL.md`: an item trashed between the last listing and the `empty-trash` command is deleted without having been shown; the path of an item inside a folder whose name ends in `\` reads as a different name.

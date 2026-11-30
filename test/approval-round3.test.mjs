@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { ApprovalGate, opHash, renderOperation } from "../dist/utils/approval.js";
 import { createApprovalStore } from "../dist/utils/approvalStore.js";
 import { showValueStrict } from "../dist/utils/text.js";
-import { ACCEPT, CANCEL, withServer, text } from "./helpers/approval-harness.mjs";
+import { ACCEPT, CANCEL, withServer, text, TRASH_A } from "./helpers/approval-harness.mjs";
 
 const OP = { tool: "drive_share_set_url", effect: "outward", fields: { path: "/my-files/Tax" } };
 const DELETE_OP = { tool: "drive_delete", effect: "irreversible", fields: { path: "/trash/a.txt" } };
@@ -93,7 +93,7 @@ describe("item 1: a stale approved record never turns a closed dialog into a yes
   });
 
   it("server: an accepted dialog leaves no record behind", async () => {
-    await withServer({ setup: staleSetup, replies: [ACCEPT] }, async (ctx) => {
+    await withServer({ setup: staleSetup, replies: [ACCEPT], env: TRASH_A }, async (ctx) => {
       const r = await ctx.call("drive_delete", { path: "/trash/a.txt" });
       assert.notEqual(r.isError, true, text(r));
       assert.equal(ctx.changes().length, 1);
@@ -102,7 +102,7 @@ describe("item 1: a stale approved record never turns a closed dialog into a yes
   });
 
   it("server: with no dialog, approve once in the terminal and the call runs once (unchanged)", async () => {
-    await withServer({ caps: {} }, async (ctx) => {
+    await withServer({ caps: {}, env: TRASH_A }, async (ctx) => {
       const code = codeOf(await ctx.call("drive_delete", { path: "/trash/a.txt" }));
       createApprovalStore({ dir: join(ctx.dir, "approvals") }).approve(code);
       assert.notEqual((await ctx.call("drive_delete", { path: "/trash/a.txt" })).isError, true);

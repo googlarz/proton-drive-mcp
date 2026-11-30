@@ -286,7 +286,7 @@ describe("walkTree", () => {
   });
 
   it("DriveService writes invalidate cached walks", async () => {
-    const tree = { ...small(), "/trash": [] };
+    const tree = { ...small(), "/trash": [file("x.pdf", 1)] };
     const writes = [];
     const runner = async (args) => {
       if (args[1] === "list") return tree[args[2]];
@@ -316,7 +316,7 @@ describe("walkTree", () => {
   });
 
   it("a failing write still invalidates (it may have half-applied)", async () => {
-    const tree = { ...small(), "/trash": [] };
+    const tree = { ...small(), "/trash": [file("x.pdf", 1)] };
     const runner = async (args) => {
       if (args[1] === "list") return tree[args[2]];
       throw new Error("boom");

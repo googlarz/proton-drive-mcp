@@ -12,6 +12,8 @@ import { walkTree, invalidatePath } from "../dist/services/walk.js";
 import { planCleanup } from "../dist/services/cleanup.js";
 import { describeOperation } from "../dist/utils/describeOperation.js";
 import { DriveService } from "../dist/services/drive.js";
+import { timeoutFor } from "../dist/utils/subprocess.js";
+import { pathToFileURL } from "node:url";
 import { makeSandbox, fakeEnv, nonVersionCalls, readArgvLog, startServer, DIST_CLI, ROOT } from "./helpers/mcp-client.mjs";
 import { withServer, text } from "./helpers/approval-harness.mjs";
 
@@ -418,6 +420,58 @@ describe("model mode: drive_empty_trash lists what it deletes", () => {
       assert.equal(ctx.changes().length, 0);
       assert.equal(ctx.lastAudit().outcome, "error");
     }));
+  }
+});
+
+describe("permanent delete: the trash listing must show exactly the item", () => {
+  const NOT_SHOWN = [["no output", null], ["an empty listing", []], ["a listing without the item", [{ name: "other", uid: "u2", type: "file" }]]];
+  for (const [label, listing] of NOT_SHOWN) {
+    for (const root of ["trash", "photos-trash"]) {
+      it(`/${root}, ${label}: nothing is deleted`, async () => {
+        const calls = [];
+        const drive = new DriveService(async (args) => { calls.push(args); return listing; });
+        await assert.rejects(drive.delete(`/${root}/a.txt`), new RegExp(`listing of /${root} does not show /${root}/a\\.txt.*Nothing was deleted`));
+        await assert.rejects(drive.delete(undefined, "u1"), /No item with uid u1/);
+        assert.deepEqual(calls.filter((c) => c[1] !== "list"), []);
+      });
+    }
+    it(`restore by path, ${label}: still sent to the CLI (it can be undone)`, async () => {
+      const calls = [];
+      const drive = new DriveService(async (args) => { calls.push(args); return args[1] === "list" ? listing : null; });
+      await drive.restore("/trash/a.txt");
+      assert.deepEqual(calls.at(-1), ["filesystem", "restore", "/trash/a.txt"]);
+    });
+  }
+
+  it("drive_delete reports the refusal and runs no delete", () =>
+    withServer({ approval: "model", caps: {}, env: { FAKE_STDOUT: "[]" } }, async (ctx) => {
+      const r = await ctx.call("drive_delete", { path: "/trash/a.txt", confirmed: true });
+      assert.equal(r.isError, true);
+      assert.match(text(r), /does not show \/trash\/a\.txt.*Nothing was deleted/);
+      assert.equal(ctx.changes().length, 0);
+    }));
+});
+
+describe("drive_empty_trash time limit", () => {
+  const HOOK = pathToFileURL(join(ROOT, "test", "helpers", "log-empty-trash.mjs")).href;
+  const ONE = JSON.stringify([{ name: "big folder", uid: "u1", type: "folder" }]);
+  const accept = () => ({ action: "accept", content: { approve: true } });
+  for (const [label, options, args] of [
+    ["confirmed=true", { caps: {} }, { confirmed: true }],
+    ["the user asked by the client", { replies: accept }, {}],
+  ]) {
+    it(`model mode, ${label}: at least 10 minutes, however few items are listed`, async () => {
+      const sb = makeSandbox();
+      const log = join(sb.dir, "empty-trash.log");
+      try {
+        await withServer({ approval: "model", ...options, env: { FAKE_STDOUT: ONE, NODE_OPTIONS: `--import ${HOOK}`, TEST_EMPTY_TRASH_LOG: log } }, async (ctx) => {
+          const r = await ctx.call("drive_empty_trash", args);
+          assert.ok(!r.isError, text(r));
+        });
+        const items = JSON.parse(readFileSync(log, "utf8").trim()) ?? undefined;
+        assert.ok(timeoutFor(["filesystem", "empty-trash"], { items }) >= 600_000, `items=${items}`);
+      } finally { sb.cleanup(); }
+    });
   }
 });
 

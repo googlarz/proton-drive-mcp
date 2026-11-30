@@ -85,7 +85,8 @@ describe("item 2: one dialog at a time", () => {
   });
 
   it("an accept still runs exactly once while the others are turned away", async () => {
-    await withServer({ replies: async () => { await sleep(300); return ACCEPT; } }, async (ctx) => {
+    const env = { FAKE_TRASH_NAMES: Array.from({ length: 5 }, (_, i) => `g${i}.txt`).join(",") };
+    await withServer({ replies: async () => { await sleep(300); return ACCEPT; }, env }, async (ctx) => {
       const results = await Promise.all(Array.from({ length: 5 }, (_, i) => ctx.call("drive_delete", { path: `/trash/g${i}.txt` })));
       assert.equal(results.filter((r) => !r.isError).length, 1);
       assert.equal(ctx.changes().length, 1);

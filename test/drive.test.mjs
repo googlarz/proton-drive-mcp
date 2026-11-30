@@ -495,7 +495,7 @@ describe("delete", () => {
   it("calls filesystem delete without --confirm (no such CLI flag)", async () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
-    t.setResult(null);
+    t.queue([{ uid: "u1", name: "old.pdf", type: "file" }], null);
     await drive.delete("/trash/old.pdf");
     assert.deepEqual(t.lastCall(), ["filesystem", "delete", "/trash/old.pdf"]);
   });
@@ -1327,7 +1327,7 @@ describe("drive_delete confirmed gate", () => {
   it("proceeds when confirmed is true", async () => {
     const { DriveService } = await import("../dist/services/drive.js");
     const calls = [];
-    const runner = async (args) => { calls.push(args); return null; };
+    const runner = async (args) => { calls.push(args); return args[1] === "list" ? [{ uid: "u1", name: "test.txt", type: "file" }] : null; };
     const drive = new DriveService(runner);
 
     await drive.delete("/trash/test.txt");

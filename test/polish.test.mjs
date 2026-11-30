@@ -205,6 +205,7 @@ describe("elicitation for gated tools", () => {
     try { await fn(client, sb); } finally { await client.close(); sb.cleanup(); }
   }
   const text = (r) => r.content[0].text;
+  const TRASHED = JSON.stringify([{ uid: "u1", name: "a.txt", type: "file" }]);
 
   it("human accept runs the gated call; asked once, the model never supplied confirmed", async () => {
     let asked = 0;
@@ -213,7 +214,7 @@ describe("elicitation for gated tools", () => {
       assert.notEqual(r.isError, true);
       assert.equal(asked, 1);
       assert.ok(nonVersionCalls(sb.argvLog).some((a) => a.includes("delete") || a.includes("remove") || a.includes("/trash/a.txt")));
-    });
+    }, "json", { FAKE_STDOUT: TRASHED });
   });
 
   for (const [label, reply] of [["decline", { action: "decline" }], ["cancel", { action: "cancel" }], ["accept without approve", { action: "accept", content: { approve: false } }]]) {
@@ -236,8 +237,8 @@ describe("elicitation for gated tools", () => {
       const r = await client.callTool({ name: "drive_delete", arguments: { path: "/trash/a.txt" } });
       assert.notEqual(r.isError, true);
       assert.equal(asked, 1);
-      assert.ok(nonVersionCalls(sb.argvLog).length > 0);
-    });
+      assert.ok(nonVersionCalls(sb.argvLog).some((a) => a[1] === "delete"));
+    }, "json", { FAKE_STDOUT: TRASHED });
     await withClient({ elicitation: { form: {} } }, async () => ({ action: "decline" }), async (client, sb) => {
       const r = await client.callTool({ name: "drive_empty_trash", arguments: {} });
       assert.equal(r.isError, true);

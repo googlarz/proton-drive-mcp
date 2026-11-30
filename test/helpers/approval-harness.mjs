@@ -59,6 +59,8 @@ export async function withServer(opts, fn) {
   try { return await fn(ctx); } finally { await client.close(); sb.cleanup(); }
 }
 
+/** Env: /trash lists a.txt, so it can be permanently deleted. */
+export const TRASH_A = { FAKE_TRASH_NAMES: "a.txt" };
 /** A JSON file {folder: [items]} for FAKE_TREE; returns its path. */
 export function writeTree(dir, tree) {
   const p = join(dir, "tree.json");
