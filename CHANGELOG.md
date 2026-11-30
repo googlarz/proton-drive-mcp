@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.13.1 — 2026-11-30
 
 ### Security
 - Permanent delete (`drive_delete` and `proton-drive-cli delete`) now takes exactly one item directly under `/trash/` or `/photos-trash/`. Any other path, nested trash paths included, is refused before anyone is asked and before any CLI command. Until now this was left to the CLI.
