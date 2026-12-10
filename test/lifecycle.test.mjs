@@ -67,13 +67,16 @@ describe("launch and startup", () => {
     await c.close();
   });
 
-  it("answers initialize in under 2s even when the startup `version` probe hangs", async () => {
+  it("answers initialize without waiting for a hung startup `version` probe", async () => {
     const sb = newSandbox();
     const c = track(new McpClient({ env: fakeEnv("hang", sb, { FAKE_HANG_VERSION: "1" }) }));
     const t0 = Date.now();
-    await c.initialize({ timeout: 5000 });
+    await c.initialize({ timeout: 10_000 });
     const elapsed = Date.now() - t0;
-    assert.ok(elapsed < 2000, `initialize took ${elapsed}ms`);
+    // The server gives up on the probe after 5s, so a server that waited for it could not answer before that. The margin
+    // below 5s is only for slow runners.
+    assert.ok(elapsed < 4500, `initialize took ${elapsed}ms`);
+    assert.ok(await waitFor(() => readPids(sb.pidFile).some((r) => r.argv0 === "version"), 5000), "the version probe never hung");
     const tools = await c.listTools();
     assert.equal(tools.length, 58);
     c.kill("SIGTERM");

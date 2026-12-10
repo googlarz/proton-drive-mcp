@@ -7,7 +7,10 @@ import { join } from "node:path";
 import { createApprovalStore } from "../dist/utils/approvalStore.js";
 import { showValueStrict } from "../dist/utils/text.js";
 import { renderOperation } from "../dist/utils/approval.js";
-import { ACCEPT, DECLINE, CANCEL, NO_APPROVE, THROWS, withServer, writeTree, text } from "./helpers/approval-harness.mjs";
+import { ACCEPT, DECLINE, CANCEL, NO_APPROVE, THROWS, withServer as baseServer, writeTree, text, TRASH_MANY } from "./helpers/approval-harness.mjs";
+
+// drive_delete is refused unless the trash lists its item.
+const withServer = (opts, fn) => baseServer({ ...opts, env: { ...TRASH_MANY, ...opts.env } }, fn);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const codeOf = (r) => /approve ([A-Z2-9]{4}-[A-Z2-9]{4})/.exec(text(r))?.[1];
@@ -197,19 +200,22 @@ describe("item 5: operations addressed by uid show a name the human can recognis
     }
   });
 
-  it("drive_delete by uid shows the trashed item's path; by path it does not look anything up", async () => {
-    const trash = (sb) => ({ FAKE_TREE: writeTree(sb.dir, { "/trash": [{ uid: "u-1", name: { ok: true, value: "secret.txt" }, type: "file" }] }) });
-    await withServer({ fakeMode: "tree", setup: trash, replies: [DECLINE, DECLINE, DECLINE] }, async (ctx) => {
+  it("by uid shows the trashed item's path; by path it does not look anything up", async () => {
+    const trash = (sb) => ({ FAKE_TREE: writeTree(sb.dir, { "/trash": [{ uid: "u-1", name: { ok: true, value: "secret.txt" }, type: "file" }], "/photos-trash": [] }) });
+    await withServer({ fakeMode: "tree", setup: trash, replies: [DECLINE, DECLINE] }, async (ctx) => {
       await ctx.call("drive_delete", { uid: "u-1" });
       assert.match(ctx.messages[0], /^uid: u-1$/m);
       assert.match(ctx.messages[0], /^item: \/trash\/secret\.txt$/m);
-      await ctx.call("drive_delete", { uid: "u-9" });
-      assert.match(ctx.messages[1], /^item: \(name not resolved\)$/m);
+      assert.match(text(await ctx.call("drive_delete", { uid: "u-9" })), /No item with uid u-9/);
+      assert.equal(ctx.asked, 1);
       await ctx.call("drive_delete", { path: "/trash/secret.txt" });
-      assert.doesNotMatch(ctx.messages[2], /^item:/m);
+      assert.doesNotMatch(ctx.messages[1], /^item:/m);
     });
-    await withServer({ fakeMode: "fail-stderr", replies: [DECLINE] }, async (ctx) => {
-      await ctx.call("drive_delete", { uid: "u-1" });
+    // An unreadable trash: a permanent delete is not asked about at all; a restore says it could not name the item.
+    await withServer({ fakeMode: "fail-stderr", approval: "strict", replies: [DECLINE] }, async (ctx) => {
+      assert.equal((await ctx.call("drive_delete", { uid: "u-1" })).isError, true);
+      assert.equal(ctx.asked, 0);
+      await ctx.call("drive_restore", { uid: "u-1" });
       assert.match(ctx.messages[0], /^item: \(name not resolved\)$/m);
     });
   });

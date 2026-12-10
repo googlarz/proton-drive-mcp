@@ -7,10 +7,15 @@ import { join } from "node:path";
 import { ApprovalGate, opHash, renderOperation } from "../dist/utils/approval.js";
 import { createApprovalStore } from "../dist/utils/approvalStore.js";
 import { showValueStrict } from "../dist/utils/text.js";
+import { canonical } from "../dist/utils/audit.js";
+import { createHash } from "node:crypto";
 import { ACCEPT, CANCEL, withServer, text, TRASH_A } from "./helpers/approval-harness.mjs";
 
 const OP = { tool: "drive_share_set_url", effect: "outward", fields: { path: "/my-files/Tax" } };
 const DELETE_OP = { tool: "drive_delete", effect: "irreversible", fields: { path: "/trash/a.txt" } };
+// The operation as the server builds it outside model mode: itemDigest binds it to the listed item (uid u1 in TRASH_A).
+const itemDigest = createHash("sha256").update(canonical(["/trash/a.txt", "u1"])).digest("hex").slice(0, 32);
+const SERVER_DELETE_OP = { ...DELETE_OP, fields: { ...DELETE_OP.fields, itemDigest } };
 const freshDir = () => mkdtempSync(join(tmpdir(), "pdmcp-r3-"));
 const codeOf = (r) => /approve ([A-Z2-9]{4}-[A-Z2-9]{4})/.exec(r.message ?? text(r))?.[1];
 
@@ -72,13 +77,13 @@ describe("item 1: a stale approved record never turns a closed dialog into a yes
 
   const staleSetup = (sb) => {
     const store = createApprovalStore({ dir: join(sb.dir, "approvals") });
-    const r = store.request({ tool: DELETE_OP.tool, opHash: opHash(DELETE_OP), summary: "old" });
+    const r = store.request({ tool: SERVER_DELETE_OP.tool, opHash: opHash(SERVER_DELETE_OP), summary: "old" });
     store.approve(r.code);
     return {};
   };
 
   it("server: a terminal-approved, unused record is not used after the user closes the dialog", async () => {
-    await withServer({ setup: staleSetup, replies: [CANCEL, CANCEL] }, async (ctx) => {
+    await withServer({ setup: staleSetup, replies: [CANCEL, CANCEL], env: TRASH_A }, async (ctx) => {
       const store = createApprovalStore({ dir: join(ctx.dir, "approvals") });
       const stale = store.list()[0].code;
       const first = await ctx.call("drive_delete", { path: "/trash/a.txt" });

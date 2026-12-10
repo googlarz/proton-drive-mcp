@@ -147,6 +147,12 @@ function itemResults(result: unknown, action: string): BatchItemResult[] {
   });
 }
 
+export interface TrashTarget {
+  /** The /trash/<name> or /photos-trash/<name> path the CLI is given. */
+  target: string;
+  uid?: string;
+}
+
 // Confirmed live: `sharing status /my-files` fails with "Error decrypting
 // session keys" — roots are not shareable nodes.
 export const ROOT_PATHS = new Set(["/my-files", "/photos", "/albums", "/trash", "/photos-trash", "/shared-with-me", "/shared-by-me", "/devices"]);
@@ -500,15 +506,33 @@ export class DriveService {
   // /trash or /photos-trash (checked here; the CLI rejects live paths too). No
   // --confirm flag exists on the CLI side; our own confirmed-gate lives in the MCP layer.
   async delete(remotePath?: string, uid?: string): Promise<void> {
+    await this.deleteResolved((await this.resolveDeleteTarget(remotePath, uid)).target);
+  }
+
+  /**
+   * Every check a permanent delete makes, without deleting: the one listed item it would act on. The MCP server runs this
+   * before it asks the user and again after, then passes `target` to deleteResolved.
+   */
+  async resolveDeleteTarget(remotePath?: string, uid?: string): Promise<TrashTarget> {
     // The normalised path is what gets the duplicate check, so it is the same string the CLI receives.
     const path = remotePath === undefined ? undefined : validateTrashPath(remotePath);
-    const resolved = await this.resolveTrashTarget(path, uid, true);
+    const found = await this.resolveTrashTarget(path, uid, true);
     // Only reachable by uid: a path argument with such characters was refused above.
-    if (hasControlChars(resolved)) {
-      throw new Error(`The trashed item with uid ${uid} has a tab, line break or other control character in its name, so it cannot be deleted on its own here. Nothing was deleted. Delete it in the Proton Drive web or desktop app, or empty the whole trash (drive_empty_trash), which permanently deletes everything in /trash.`);
+    if (hasControlChars(found.target)) {
+      // empty-trash leaves /photos-trash alone, so it is no way out for a photo.
+      const other = found.target.startsWith("/photos-trash/") ? "" : ", or empty the whole trash (drive_empty_trash), which permanently deletes everything in /trash";
+      throw new Error(`The trashed item with uid ${uid} has a tab, line break or other control character in its name, so it cannot be deleted on its own here. Nothing was deleted. Delete it in the Proton Drive web or desktop app${other}.`);
+    }
+    // The approval is bound to the uid: without one a later item of the same name could not be told apart from this one.
+    if (!found.uid) {
+      throw new Error(`The trash listing gives no uid for ${found.target}, so this item cannot be told apart from another one with the same name. Nothing was deleted. Delete it in the Proton Drive web or desktop app.`);
     }
     // Checked again after resolving: a uid takes its path from the listed name, which another client may have set to "..".
-    const target = validateTrashPath(resolved);
+    return { ...found, target: validateTrashPath(found.target) };
+  }
+
+  /** `target` must come from resolveDeleteTarget. */
+  async deleteResolved(target: string): Promise<void> {
     try { assertItemsOk(await this.run(["filesystem", "delete", target]), "Delete"); } finally { invalidatePath(target); }
   }
 
@@ -708,7 +732,7 @@ export class DriveService {
   }
 
   async restore(remotePath?: string, uid?: string): Promise<void> {
-    const target = await this.resolveTrashTarget(remotePath, uid);
+    const { target } = await this.resolveTrashTarget(remotePath, uid);
     // finally + "/": the original location is unknown, so drop every cached walk (trash included)
     try { assertItemsOk(await this.run(["filesystem", "restore", target]), "Restore"); } finally { invalidatePath("/"); }
   }
@@ -726,12 +750,18 @@ export class DriveService {
   // same name in between is not detected.
   // `mustBeListed` (permanent delete): a listing that does not show the item, empty or missing ones included, proves
   // nothing about uniqueness. Restore does not ask for it: it can be undone, and the CLI rejects what it cannot find.
-  async resolveTrashTarget(remotePath?: string, uid?: string, mustBeListed = false): Promise<string> {
+  // Only a permanent delete also looks a bare uid up in /photos-trash.
+  async resolveTrashTarget(remotePath?: string, uid?: string, mustBeListed = false): Promise<TrashTarget> {
     if (!remotePath && !uid) throw new Error("Provide path or uid (from drive_list_trash).");
     // Any path under a trash root is looked up, whatever its name holds (a trailing "\" included).
     const root = remotePath?.match(/^\/(trash|photos-trash)\//)?.[1];
-    if (!uid && !root) return remotePath as string;
-    const trashed = await this.list(`/${root ?? "trash"}`, { includeUid: true });
+    if (!uid && !root) return { target: remotePath as string };
+    let listed = root ?? "trash";
+    let trashed = await this.list(`/${listed}`, { includeUid: true });
+    if (mustBeListed && uid && !root && !trashed.some((f) => f.uid === uid)) {
+      listed = "photos-trash";
+      trashed = await this.list(`/${listed}`, { includeUid: true });
+    }
     let target = remotePath as string;
     if (uid) {
       const item = trashed.find((f) => f.uid === uid);
@@ -751,15 +781,13 @@ export class DriveService {
       );
     }
     if (mustBeListed && matches.length === 0) {
-      throw new Error(`The listing of /${root ?? "trash"} does not show ${target}, so it cannot be checked that exactly one item would be deleted. Nothing was deleted. List the trash again and pass the path or uid as it is shown there.`);
+      throw new Error(`The listing of /${listed} does not show ${target}, so it cannot be checked that exactly one item would be deleted. Nothing was deleted. List the trash again and pass the path or uid as it is shown there.`);
     }
-    return target;
+    return { target, uid: matches[0]?.uid };
   }
 
-  /** `items`: how many the caller saw in the trash; sizes the timeout. */
-  async emptyTrash(items?: number): Promise<void> {
-    const args = ["filesystem", "empty-trash"];
-    try { await (items === undefined ? this.run(args) : this.run(args, { items })); } finally { invalidatePath("/trash"); invalidatePath("/photos-trash"); }
+  async emptyTrash(): Promise<void> {
+    try { await this.run(["filesystem", "empty-trash"]); } finally { invalidatePath("/trash"); invalidatePath("/photos-trash"); }
   }
 
   // The destination is the target PARENT folder (unlike move). `newName` maps to

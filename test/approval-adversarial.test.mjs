@@ -12,7 +12,10 @@ import { fileURLToPath } from "node:url";
 import { createApprovalStore } from "../dist/utils/approvalStore.js";
 import { ApprovalGate } from "../dist/utils/approval.js";
 import { AuditLog } from "../dist/utils/audit.js";
-import { ACCEPT, DECLINE, CANCEL, NO_APPROVE, THROWS, withServer, writeTree, text, TRASH_A } from "./helpers/approval-harness.mjs";
+import { ACCEPT, DECLINE, CANCEL, NO_APPROVE, THROWS, withServer as baseServer, writeTree, text, TRASH_A, TRASH_MANY } from "./helpers/approval-harness.mjs";
+
+// drive_delete is refused unless the trash lists its item.
+const withServer = (opts, fn) => baseServer({ ...opts, env: { ...TRASH_MANY, ...opts.env } }, fn);
 
 const execFileP = promisify(execFile);
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");

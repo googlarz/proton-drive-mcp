@@ -200,7 +200,7 @@ describe("elicitation for gated tools", () => {
     const sb = makeSandbox();
     const client = new Client({ name: "t", version: "0" }, { capabilities });
     if (handler) client.setRequestHandler(ElicitRequestSchema, handler);
-    const transport = new StdioClientTransport({ command: process.execPath, args: [DIST_INDEX], env: fakeEnv(mode, sb, { PROTON_DRIVE_APPROVAL: "human", ...extraEnv }) });
+    const transport = new StdioClientTransport({ command: process.execPath, args: [DIST_INDEX], env: fakeEnv(mode, sb, { PROTON_DRIVE_APPROVAL: "human", FAKE_TRASH_NAMES: "a.txt", ...extraEnv }) });
     await client.connect(transport);
     try { await fn(client, sb); } finally { await client.close(); sb.cleanup(); }
   }
@@ -226,7 +226,7 @@ describe("elicitation for gated tools", () => {
           // an explicit no is final; a closed dialog (cancel) offers the terminal route instead, which still needs a human
           assert.match(text(r), label === "cancel" ? /proton-drive-cli approve/ : /declined/);
         }
-        assert.deepEqual(nonVersionCalls(sb.argvLog), []);
+        assert.deepEqual(mutations(sb), []);
       });
     });
   }
@@ -251,7 +251,7 @@ describe("elicitation for gated tools", () => {
       const r = await client.callTool({ name: "drive_delete", arguments: { path: "/trash/a.txt" } });
       assert.equal(r.isError, true);
       assert.match(text(r), /proton-drive-cli approve [A-Z2-9]{4}-[A-Z2-9]{4}/);
-      assert.deepEqual(nonVersionCalls(sb.argvLog), []);
+      assert.deepEqual(mutations(sb), []);
     });
   });
 
@@ -270,7 +270,7 @@ describe("elicitation for gated tools", () => {
       const r = await client.callTool({ name: "drive_delete", arguments: { path: "/trash/a.txt", confirmed: true } });
       assert.equal(r.isError, true);
       assert.match(text(r), /needs the user's approval/);
-      assert.deepEqual(nonVersionCalls(sb.argvLog), []);
+      assert.deepEqual(mutations(sb), []);
     });
   });
 
@@ -345,7 +345,7 @@ describe("elicitation for gated tools", () => {
     await withClient({ elicitation: { form: {} } }, async (req) => { seen.push(req.params.message); return { action: "decline" }; }, async (client) => {
       await client.callTool({ name: "drive_delete", arguments: { path: a, confirmed: false } });
       await client.callTool({ name: "drive_delete", arguments: { path: b, confirmed: false } });
-    });
+    }, "json", { FAKE_TRASH_NAMES: [a, b].map((p) => p.slice("/trash/".length)).join(",") });
     assert.match(seen[0], /-first\.txt/);
     assert.match(seen[1], /-second\.txt/);
     assert.ok(seen[0].includes("…"));
@@ -378,7 +378,7 @@ describe("elicitation for gated tools", () => {
         assert.match(text(r), i < 5 ? /declined/ : /too many approval requests/);
       }
       assert.equal(asked, 5);
-      assert.deepEqual(nonVersionCalls(sb.argvLog), []);
+      assert.deepEqual(mutations(sb), []);
     });
   });
 });

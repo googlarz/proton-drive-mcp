@@ -255,7 +255,7 @@ describe("ungated mutating tools: no prompt in human mode, a prompt in strict mo
 // ---- modes ------------------------------------------------------------------------------------------------------------
 describe("modes", () => {
   it("no PROTON_DRIVE_APPROVAL variable at all means human mode: confirmed=true alone is not enough", async () => {
-    await withServer({ approval: null, caps: {} }, async (ctx) => {
+    await withServer({ approval: null, caps: {}, env: TRASH_A }, async (ctx) => {
       const r = await ctx.call("drive_delete", { path: "/trash/a.txt", confirmed: true });
       assert.equal(r.isError, true);
       assert.match(text(r), /needs the user's approval/);
@@ -596,7 +596,7 @@ describe("approval store channel", () => {
   });
 
   it("an unusable approvals folder refuses with approval_required and runs nothing", async () => {
-    await withServer({ caps: {}, setup: (sb) => { writeFileSync(join(sb.dir, "blocker"), "x"); return { PROTON_DRIVE_APPROVAL_DIR: join(sb.dir, "blocker", "sub") }; } }, async (ctx) => {
+    await withServer({ caps: {}, env: TRASH_A, setup: (sb) => { writeFileSync(join(sb.dir, "blocker"), "x"); return { PROTON_DRIVE_APPROVAL_DIR: join(sb.dir, "blocker", "sub") }; } }, async (ctx) => {
       const r = await ctx.call("drive_delete", { path: "/trash/a.txt", confirmed: true });
       assert.equal(r.isError, true);
       assert.deepEqual(ctx.changes(), []);

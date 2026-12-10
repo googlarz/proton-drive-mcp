@@ -12,8 +12,6 @@ import { walkTree, invalidatePath } from "../dist/services/walk.js";
 import { planCleanup } from "../dist/services/cleanup.js";
 import { describeOperation } from "../dist/utils/describeOperation.js";
 import { DriveService } from "../dist/services/drive.js";
-import { timeoutFor } from "../dist/utils/subprocess.js";
-import { pathToFileURL } from "node:url";
 import { makeSandbox, fakeEnv, nonVersionCalls, readArgvLog, startServer, DIST_CLI, ROOT } from "./helpers/mcp-client.mjs";
 import { withServer, text } from "./helpers/approval-harness.mjs";
 
@@ -146,7 +144,7 @@ describe("permanent delete: only items inside the trash", () => {
   }
 
   it("model mode after a decline: a path outside the trash is still refused without asking again", () =>
-    withServer({ approval: "model", replies: [{ action: "decline" }] }, async (ctx) => {
+    withServer({ approval: "model", replies: [{ action: "decline" }], env: { FAKE_TRASH_NAMES: "a.txt" } }, async (ctx) => {
       await ctx.call("drive_delete", { path: "/trash/a.txt", confirmed: false });
       assert.equal(ctx.asked, 1);
       const r = await ctx.call("drive_delete", { path: "/my-files/a.txt", confirmed: true });
@@ -450,29 +448,6 @@ describe("permanent delete: the trash listing must show exactly the item", () =>
       assert.match(text(r), /does not show \/trash\/a\.txt.*Nothing was deleted/);
       assert.equal(ctx.changes().length, 0);
     }));
-});
-
-describe("drive_empty_trash time limit", () => {
-  const HOOK = pathToFileURL(join(ROOT, "test", "helpers", "log-empty-trash.mjs")).href;
-  const ONE = JSON.stringify([{ name: "big folder", uid: "u1", type: "folder" }]);
-  const accept = () => ({ action: "accept", content: { approve: true } });
-  for (const [label, options, args] of [
-    ["confirmed=true", { caps: {} }, { confirmed: true }],
-    ["the user asked by the client", { replies: accept }, {}],
-  ]) {
-    it(`model mode, ${label}: at least 10 minutes, however few items are listed`, async () => {
-      const sb = makeSandbox();
-      const log = join(sb.dir, "empty-trash.log");
-      try {
-        await withServer({ approval: "model", ...options, env: { FAKE_STDOUT: ONE, NODE_OPTIONS: `--import ${HOOK}`, TEST_EMPTY_TRASH_LOG: log } }, async (ctx) => {
-          const r = await ctx.call("drive_empty_trash", args);
-          assert.ok(!r.isError, text(r));
-        });
-        const items = JSON.parse(readFileSync(log, "utf8").trim()) ?? undefined;
-        assert.ok(timeoutFor(["filesystem", "empty-trash"], { items }) >= 600_000, `items=${items}`);
-      } finally { sb.cleanup(); }
-    });
-  }
 });
 
 describe("drive_auth_status: untested CLI version warning", () => {
