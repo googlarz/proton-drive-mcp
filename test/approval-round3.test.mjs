@@ -78,7 +78,7 @@ describe("item 1: a stale approved record never turns a closed dialog into a yes
   };
 
   it("server: a terminal-approved, unused record is not used after the user closes the dialog", async () => {
-    await withServer({ setup: staleSetup, replies: [CANCEL, CANCEL] }, async (ctx) => {
+    await withServer({ setup: staleSetup, replies: [CANCEL, CANCEL], env: TRASH_A }, async (ctx) => {
       const store = createApprovalStore({ dir: join(ctx.dir, "approvals") });
       const stale = store.list()[0].code;
       const first = await ctx.call("drive_delete", { path: "/trash/a.txt" });

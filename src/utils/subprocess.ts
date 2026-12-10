@@ -19,14 +19,13 @@ const MAX_ERROR_CHARS = 1500;
 const TRANSFER_COMMANDS = new Set(["upload", "download", "copy", "move"]);
 const TRANSFER_GROUPS = new Set(["filesystem", "photo"]);
 
-// Trash, restore and delete take longer the more items one call names; empty-trash names none, so the caller passes the count.
+// Trash, restore and delete take longer the more items one call names. Empty-trash names none, and one trashed folder can
+// hold any number of files, so it always gets the longest limit.
 const BATCH_COMMANDS = new Set(["trash", "restore", "delete"]);
 const PER_ITEM_TIMEOUT_MS = 5_000;
 const MAX_BATCH_TIMEOUT_MS = 10 * 60_000;
 
 export interface RunOptions {
-  /** How many items the command touches, when the arguments do not say. */
-  items?: number;
   /** A shorter limit than the command's default, for a check that must not hold up its caller. */
   timeoutMs?: number;
 }
@@ -35,7 +34,7 @@ export function timeoutFor(args: string[], opts: RunOptions = {}): number {
   if (opts.timeoutMs !== undefined) return opts.timeoutMs;
   // args[0] is the group (e.g. "filesystem"), args[1] is the subcommand
   if (args[0] === "filesystem" && args[1] === "empty-trash") {
-    return opts.items === undefined ? MAX_BATCH_TIMEOUT_MS : Math.min(MAX_BATCH_TIMEOUT_MS, 2 * DEFAULT_TIMEOUT_MS + PER_ITEM_TIMEOUT_MS * opts.items);
+    return MAX_BATCH_TIMEOUT_MS;
   }
   if (args[0] === "filesystem" && BATCH_COMMANDS.has(args[1] ?? "")) {
     return Math.min(MAX_BATCH_TIMEOUT_MS, DEFAULT_TIMEOUT_MS + PER_ITEM_TIMEOUT_MS * (args.length - 2));

@@ -1,0 +1,101 @@
+// drive_delete: a bare uid is found in /photos-trash too, and whatever would refuse the delete does so before anyone is
+// asked, then again after the approval. Fake CLI only.
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { DriveService } from "../dist/services/drive.js";
+import { ACCEPT, withServer, writeTree, text } from "./helpers/approval-harness.mjs";
+
+const item = (name, uid) => ({ name, uid, type: "file", trashTime: "2026-11-01T10:00:00Z" });
+
+describe("DriveService.delete by uid in /photos-trash", () => {
+  function service(folders) {
+    const calls = [];
+    const drive = new DriveService(async (args) => { calls.push(args); return args[1] === "list" ? folders[args[2]] : []; });
+    return { drive, calls, mutations: () => calls.filter((c) => c[1] !== "list") };
+  }
+  const FOLDERS = { "/trash": [item("a.txt", "t1")], "/photos-trash": [item("p.jpg", "p1"), item("d.jpg", "d1"), item("d.jpg", "d2")] };
+
+  it("deletes the one photo with that uid", async () => {
+    const s = service(FOLDERS);
+    await s.drive.delete(undefined, "p1");
+    assert.deepEqual(s.mutations(), [["filesystem", "delete", "/photos-trash/p.jpg"]]);
+  });
+
+  it("a uid found in /trash does not need /photos-trash", async () => {
+    const s = service(FOLDERS);
+    await s.drive.delete(undefined, "t1");
+    assert.deepEqual(s.calls.map((c) => c[2]), ["/trash", "/trash/a.txt"]);
+  });
+
+  it("a photo with a control character in its name is not sent to empty-trash, which keeps photos", async () => {
+    const s = service({ "/trash": [], "/photos-trash": [item("t\tab", "c1")] });
+    await assert.rejects(s.drive.delete(undefined, "c1"), (e) => /control character/.test(e.message) && !/empty/.test(e.message));
+    assert.deepEqual(s.mutations(), []);
+  });
+
+  it("refuses a photo whose name is shared, and an unknown uid", async () => {
+    const s = service(FOLDERS);
+    await assert.rejects(s.drive.delete(undefined, "d2"), /2 trashed items share the path \/photos-trash\/d\.jpg/);
+    await assert.rejects(s.drive.delete(undefined, "nope"), /No item with uid nope/);
+    assert.deepEqual(s.mutations(), []);
+  });
+});
+
+const tree = (folders) => ({ fakeMode: "tree", setup: (sb) => ({ FAKE_TREE: writeTree(sb.dir, folders) }) });
+
+describe("drive_delete checks the target before asking", () => {
+  const FOLDERS = { "/trash": [item("a.txt", "t1"), item("x", "x1"), item("x", "x2"), item("t\tab", "c1")], "/photos-trash": [] };
+  for (const [label, args, why] of [
+    ["a path that is not listed", { path: "/trash/gone.txt" }, /does not show/],
+    ["an unknown uid", { uid: "nope" }, /No item with uid/],
+    ["a duplicate name", { path: "/trash/x" }, /share the path/],
+    ["a uid whose name has a control character", { uid: "c1" }, /control character/],
+  ]) {
+    for (const [mode, options, extra] of [
+      ["human", {}, {}],
+      ["model, not confirmed", { approval: "model" }, {}],
+      ["model, confirmed", { approval: "model" }, { confirmed: true }],
+    ]) {
+      it(`${mode}: ${label} is refused without a question`, () =>
+        withServer({ ...tree(FOLDERS), ...options, replies: [ACCEPT] }, async (ctx) => {
+          const r = await ctx.call("drive_delete", { ...args, ...extra });
+          assert.equal(r.isError, true);
+          assert.match(text(r), why);
+          assert.equal(ctx.asked, 0);
+          assert.deepEqual(ctx.changes(), []);
+        }));
+    }
+  }
+
+  it("a photo addressed by uid: the question names it, accept deletes it", () =>
+    withServer({ ...tree({ "/trash": [], "/photos-trash": [item("p.jpg", "p1")] }), replies: [ACCEPT] }, async (ctx) => {
+      const r = await ctx.call("drive_delete", { uid: "p1" });
+      assert.ok(!r.isError, text(r));
+      assert.match(ctx.messages[0], /\/photos-trash\/p\.jpg/);
+      assert.deepEqual(ctx.changes().map((c) => c.slice(0, 3)), [["filesystem", "delete", "/photos-trash/p.jpg"]]);
+    }));
+});
+
+describe("drive_delete checks the target again after the approval", () => {
+  for (const [label, args, after, why] of [
+    ["another item took the path", { path: "/trash/a.txt" }, [item("a.txt", "other")], /item changed/],
+    ["the uid was renamed", { uid: "t1" }, [item("b.txt", "t1")], /item changed/],
+    ["a second item got the same name", { path: "/trash/a.txt" }, [item("a.txt", "t1"), item("a.txt", "t2")], /share the path/],
+    ["the item is gone", { path: "/trash/a.txt" }, [], /does not show/],
+  ]) {
+    it(`${label}: nothing is deleted`, () => {
+      let file;
+      return withServer({
+        fakeMode: "tree", setup: (sb) => ({ FAKE_TREE: (file = writeTree(sb.dir, { "/trash": [item("a.txt", "t1")] })) }),
+        replies: () => { writeFileSync(file, JSON.stringify({ "/trash": after, "/photos-trash": [] })); return ACCEPT; },
+      }, async (ctx) => {
+        const r = await ctx.call("drive_delete", args);
+        assert.equal(r.isError, true);
+        assert.match(text(r), why);
+        assert.equal(ctx.asked, 1);
+        assert.deepEqual(ctx.changes(), []);
+      });
+    });
+  }
+});

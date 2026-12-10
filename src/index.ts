@@ -25,6 +25,7 @@ import {
   type FolderDownloadConflictStrategy,
   type PhotoUploadConflictStrategy,
   type PhotoDownloadConflictStrategy,
+  type TrashTarget,
 } from "./services/drive.js";
 import { PROMPTS, getPromptText } from "./prompts.js";
 import { isMainModule } from "./utils/isMainModule.js";
@@ -1831,9 +1832,18 @@ export async function main(options: MainOptions = {}) {
       }
     }
 
-    // Permanent delete names trash items only; any other path is refused before anyone is asked.
-    if (name === "drive_delete" && a.path !== undefined) {
-      try { validateTrashPath(a.path); } catch (err) { return handleError(err); }
+    // Permanent delete: whatever would refuse it (not a trash item, not listed, duplicate name, control characters) does
+    // so here, before anyone is asked. Skipped only for a call that is refused without a question (model mode, not confirmed).
+    let deleteArgs: { path?: string; uid?: string; seen?: TrashTarget } = {};
+    if (name === "drive_delete") {
+      try {
+        if (a.path !== undefined) validateTrashPath(a.path);
+        deleteArgs = {
+          path: a.path === undefined ? undefined : validateRemotePath(a.path),
+          uid: a.uid ? validateFlagValue(a.uid as string, "uid") : undefined,
+        };
+        if (apMode !== "model" || a.confirmed === true || canElicit()) deleteArgs.seen = await drive.resolveDeleteTarget(deleteArgs.path, deleteArgs.uid);
+      } catch (err) { return handleError(err); }
     }
 
     // The user declined this tool earlier (model mode): the assistant's confirmed=true no longer speaks for them.
@@ -2036,14 +2046,18 @@ export async function main(options: MainOptions = {}) {
           if (apMode === "model" && a.confirmed !== true) {
             throw new NeedsConfirmationError("drive_delete requires confirmed=true. Ask the user to confirm before deleting.");
           }
-          const deletePath = a.path === undefined ? undefined : validateRemotePath(a.path);
-          const deleteUid = a.uid ? validateFlagValue(a.uid as string, "uid") : undefined;
+          const { path: deletePath, uid: deleteUid, seen } = deleteArgs;
           const denied = await requireApproval({
             tool: name, effect: "irreversible", fields: fieldsOf({ path: deletePath, uid: deleteUid }),
-            ...(apMode !== "model" && deleteUid && !deletePath ? { display: await trashedItem(deleteUid) } : {}),
+            ...(apMode !== "model" && deleteUid && !deletePath && seen ? { display: { item: seen.target } } : {}),
           }, true);
           if (denied) return denied;
-          await drive.delete(deletePath, deleteUid);
+          // Checked again: the trash may have changed while the question was open.
+          const now = await drive.resolveDeleteTarget(deletePath, deleteUid);
+          if (seen && (now.target !== seen.target || now.uid !== seen.uid)) {
+            return refuse("approval_changed", "drive_delete not applied, nothing deleted: the item changed while the approval was open. Call drive_list_trash, then drive_delete again.");
+          }
+          await drive.deleteResolved(now.target);
           return ok({ message: `Deleted: ${deletePath ?? `uid ${deleteUid}`}` });
         }
 
@@ -2385,8 +2399,7 @@ export async function main(options: MainOptions = {}) {
           if (shown && opHash(await emptyTrashOperation()) !== opHash(listed)) {
             return refuse("approval_changed", "drive_empty_trash not applied, nothing deleted: the trash changed after the user approved the list. Call drive_empty_trash again to ask about the current contents.");
           }
-          // Model mode keeps the full limit: a large trashed folder counts as one item and must not be cut off mid-delete.
-          await drive.emptyTrash(apMode === "model" ? undefined : itemCount);
+          await drive.emptyTrash();
           return ok({ message: "Trash emptied.", itemCount });
         }
 

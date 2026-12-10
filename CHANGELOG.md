@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- `drive_delete` (and `proton-drive-cli delete`) by `uid` alone now finds items in `/photos-trash/`, not only `/trash/`. It still refuses unless exactly one item has that name there.
+- `drive_delete` refuses an item that is not listed, shares its name or has a control character in it before asking anyone, not after the approval. It checks again after the approval and deletes nothing if the item is no longer the only one listed under that name; in `human` and `strict` mode also nothing if the path or uid now means a different item (`approval_changed`).
+- `drive_empty_trash` gets the full 10 minutes in every approval mode. In `human` and `strict` mode the limit grew only with the number of top-level items, so emptying one large folder could be interrupted.
+- README upload, download and sync-plan examples use local paths that are accepted; relative paths such as `./dist` are refused.
+
 ## 1.13.1 — 2026-11-30
 
 ### Security

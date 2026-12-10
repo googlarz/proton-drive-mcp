@@ -281,7 +281,7 @@ The default config location is per OS (macOS `~/Library/Application Support/Clau
 ## Try it: example Claude prompts
 
 **Backup a build artifact**
-> "Upload ./dist/app-v2.zip to /my-files/Releases and tell me if it succeeded."
+> "Upload ~/projects/app/dist/app-v2.zip to /my-files/Releases and tell me if it succeeded."
 
 **Morning file triage**
 > "List everything in /my-files. Tell me what's larger than 10MB and what was modified most recently."
@@ -318,6 +318,8 @@ proton-drive-cli version              # CLI and SDK version
 
 ### Files & folders
 
+Local paths must be absolute or start with `~/` (in a shell, `"$PWD/..."` for the current folder). Relative paths such as `./dist` are refused.
+
 ```bash
 proton-drive-cli list /my-files
 proton-drive-cli list /my-files/Reports
@@ -326,11 +328,11 @@ proton-drive-cli read /my-files/notes.md --max-chars 5000   # text of a file, pa
 
 proton-drive-cli mkdir /my-files/NewFolder
 
-proton-drive-cli upload ./report.pdf /my-files/Reports
-proton-drive-cli upload ./dist /my-files/Releases --file-conflict replace --folder-conflict merge
+proton-drive-cli upload ~/Documents/report.pdf /my-files/Reports
+proton-drive-cli upload "$PWD/dist" /my-files/Releases --file-conflict replace --folder-conflict merge
 
-proton-drive-cli download /my-files/report.pdf ./local/report.pdf
-proton-drive-cli download /my-files/Reports ./local/Reports --file-conflict rename --folder-conflict merge
+proton-drive-cli download /my-files/report.pdf ~/Downloads               # into a folder
+proton-drive-cli download /my-files/Reports ~/Downloads --file-conflict rename --folder-conflict merge
 
 proton-drive-cli rename /my-files/old-name.pdf new-name.pdf   # in place, no move
 proton-drive-cli move /my-files/old-name.pdf /my-files/new-name.pdf
@@ -387,7 +389,7 @@ proton-drive-cli share audit /my-files
 proton-drive-cli checkup /my-files/Documents [--finding duplicates] [--no-sharing] [--refresh] [--json]   # health report, read-only
 proton-drive-cli undo --list                                                         # recorded batches, newest first
 proton-drive-cli undo K7Q2-M9XD [--confirm] [--json]                                  # plan; --confirm applies
-proton-drive-cli sync-plan ./local /my-files/backup --direction up
+proton-drive-cli sync-plan ~/Documents /my-files/backup --direction up
 proton-drive-cli bulk-move /my-files/Archive /my-files/a.pdf /my-files/b.pdf          # plan only
 proton-drive-cli bulk-trash /my-files/old1.txt /my-files/old2.txt --confirm           # apply
 proton-drive-cli index status                                                         # persistent index: enabled?, path, size, age, entries
@@ -442,18 +444,18 @@ proton-drive-cli album update /albums/Summer2026 --name "Summer Trip"
 proton-drive-cli album add-photo /albums/Summer2026 /photos/IMG_001.jpg
 
 proton-drive-cli photo timeline
-proton-drive-cli photo download /photos/IMG_001.jpg ./local/photos --conflict rename
-proton-drive-cli photo upload ./camera-roll --conflict skip
+proton-drive-cli photo download /photos/IMG_001.jpg ~/Pictures --conflict rename
+proton-drive-cli photo upload ~/Pictures/camera-roll --conflict skip
 ```
 
 ### Pipe and script
 
 ```bash
 # Backup build output after CI
-proton-drive-cli upload ./dist /my-files/Releases/$(date +%Y-%m-%d) --file-conflict rename --folder-conflict rename
+proton-drive-cli upload "$PWD/dist" /my-files/Releases/$(date +%Y-%m-%d) --file-conflict rename --folder-conflict rename
 
 # Download all contracts for audit
-proton-drive-cli download /my-files/Contracts ./audit/contracts
+proton-drive-cli download /my-files/Contracts ~/audit
 
 # Nightly backup via cron
 0 2 * * * proton-drive-cli upload ~/Documents /my-files/Backups/$(date +%Y-%m-%d) --file-conflict skip --folder-conflict skip
@@ -600,7 +602,7 @@ The server offers five MCP prompts (also declared in the MCPB manifest): `organi
 - The sync-folder tools (`drive_read_file` / `drive_write_file`) refuse to follow symlinks out of `PROTON_DRIVE_SYNC_PATH`.
 - Error messages come from the CLI's own output; the command line (and therefore any `--password`) is never echoed back.
 - `drive_move` accepts a full destination path (parent + new name) for a familiar interface, but the underlying CLI only has separate `move` (change parent) and `rename` (change name) commands — this MCP translates automatically, issuing one or both as needed.
-- `drive_delete` takes one item directly under `/trash/` or `/photos-trash/` — the server refuses any other path, nested trash paths included, before asking anyone (as does `proton-drive-cli delete`), and the CLI rejects live paths too. Trash an item first with `drive_trash`, or use `drive_empty_trash` to clear everything in `/trash` at once (`/photos-trash` is not emptied).
+- `drive_delete` takes one item directly under `/trash/` or `/photos-trash/` — the server refuses any other path, nested trash paths included, before asking anyone (as does `proton-drive-cli delete`), and the CLI rejects live paths too. A `uid` alone is looked up in `/trash/`, then in `/photos-trash/`, and an item that is not listed or shares its name is refused before anyone is asked. Trash an item first with `drive_trash`, or use `drive_empty_trash` to clear everything in `/trash` at once (`/photos-trash` is not emptied).
 - Approval prompts use MCP elicitation (form mode) when the client supports it (Claude Code CLI does; Claude Desktop showed no client dialog in the author's use). Otherwise, on macOS, the server shows its own dialog, which has not yet been verified on screen; otherwise it uses the terminal route (`proton-drive-cli approve <code>`, or `npx -y -p proton-drive-mcp proton-drive-cli approve <code>` without a global install; needs Node.js). See [Human approval](#human-approval-on-by-default). With `PROTON_DRIVE_APPROVAL=model` the old 1.10.1 behaviour applies: `confirmed: true` is enough, and an eliciting client is asked only when a call would otherwise be refused (and by the bulk tools and `drive_undo`); a Decline is final.
 - Walk-based tools (`drive_tree`, `drive_search`, `drive_usage`, `drive_find_duplicates`) read from a cache up to 5 minutes old (with the opt-in persistent index, up to 24 h old and marked `stale: true`; `drive_sharing_audit`, `drive_sync_plan` and `drive_find_duplicates` never serve the saved index, they only reuse saved folder listings read less than 5 minutes ago); changes made by other clients or processes are not seen until it expires or you pass `refresh: true`. The first walk of a large drive can take minutes (measured about 21 s per 1,200 files at the default concurrency (12)); `drive_search`, `drive_tree` and `drive_usage` return a `partial: true` result after 25 s and finish the walk in the background.
 - `drive_auth_status` has no native CLI equivalent — it probes by resolving `/my-files` and reports `authenticated` based on whether that succeeds, along with `approvalMode` (and `approvalHint` / `signInHint` when they apply). It also runs `proton-drive version` and adds `cliVersionWarning` when that version is untested or unreadable; a version check that fails or takes over 5 s is left out.

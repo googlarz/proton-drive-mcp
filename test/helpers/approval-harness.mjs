@@ -61,6 +61,8 @@ export async function withServer(opts, fn) {
 
 /** Env: /trash lists a.txt, so it can be permanently deleted. */
 export const TRASH_A = { FAKE_TRASH_NAMES: "a.txt" };
+/** Env: /trash lists every name the suites with many different paths delete (f0.txt ... f29.txt and a few more). */
+export const TRASH_MANY = { FAKE_TRASH_NAMES: ["a.txt", "b.txt", "z.txt", "zzz.txt", "later.txt", "secret.txt", ...Array.from({ length: 30 }, (_, i) => `f${i}.txt`)].join(",") };
 /** A JSON file {folder: [items]} for FAKE_TREE; returns its path. */
 export function writeTree(dir, tree) {
   const p = join(dir, "tree.json");

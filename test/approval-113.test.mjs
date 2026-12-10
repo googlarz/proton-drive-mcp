@@ -119,7 +119,7 @@ describe("2: model mode, a human Decline is final", () => {
   }
 
   it("after the prompt budget is used up, nothing is downgraded to confirmed=true", () =>
-    withServer({ approval: "model", replies: () => DECLINE }, async (ctx) => {
+    withServer({ approval: "model", replies: () => DECLINE, env: { FAKE_TRASH_NAMES: "a.txt" } }, async (ctx) => {
       for (let i = 0; i < 5; i++) await ctx.call("drive_delete", { ...DEL, confirmed: false });
       const r = await ctx.call("drive_share_leave", { path: "/shared-with-me/p", confirmed: false });
       assert.doesNotMatch(text(r), /confirmed=true/);
@@ -242,7 +242,7 @@ describe("5: the checkbox starts unticked", () => {
       const client = new Client({ name: "t", version: "0" }, { capabilities: { elicitation: { form: {} } } });
       let schema;
       client.setRequestHandler(ElicitRequestSchema, async (req) => { schema = req.params.requestedSchema; return DECLINE; });
-      await client.connect(new StdioClientTransport({ command: process.execPath, args: [fileURLToPath(new URL("../dist/index.js", import.meta.url))], env: fakeEnv("json", sb, { PROTON_DRIVE_APPROVAL: approval }) }));
+      await client.connect(new StdioClientTransport({ command: process.execPath, args: [fileURLToPath(new URL("../dist/index.js", import.meta.url))], env: fakeEnv("json", sb, { PROTON_DRIVE_APPROVAL: approval, FAKE_TRASH_NAMES: "a.txt" }) }));
       try {
         await client.callTool({ name: "drive_delete", arguments: { path: "/trash/a.txt" } });
         assert.equal(schema.properties.approve.default, false);
@@ -447,17 +447,15 @@ describe("10: batch trash, restore, delete and empty-trash", () => {
       assert.ok(t(sub, 20) > t(sub, 2), sub);
       assert.equal(t(sub, 100_000), 600_000, sub);
     }
+    // one trashed folder can hold any number of files, so the item count does not size this one
     assert.equal(timeoutFor(["filesystem", "empty-trash"]), 600_000);
-    assert.ok(timeoutFor(["filesystem", "empty-trash"], { items: 1 }) > 60_000);
-    assert.ok(timeoutFor(["filesystem", "empty-trash"], { items: 30 }) > timeoutFor(["filesystem", "empty-trash"], { items: 1 }));
-    assert.equal(timeoutFor(["filesystem", "empty-trash"], { items: 1e6 }), 600_000);
     assert.equal(timeoutFor(["filesystem", "list", "/trash"]), 60_000);
   });
 
-  it("emptyTrash passes the item count to the runner", async () => {
+  it("emptyTrash asks the runner for no shorter limit", async () => {
     const calls = [];
-    await new DriveService(async (args, opts) => { calls.push([args, opts]); return null; }).emptyTrash(7);
-    assert.deepEqual(calls, [[["filesystem", "empty-trash"], { items: 7 }]]);
+    await new DriveService(async (...call) => { calls.push(call); return null; }).emptyTrash();
+    assert.deepEqual(calls, [[["filesystem", "empty-trash"]]]);
   });
 
   it("an interrupted call says the outcome is unknown", async () => {
