@@ -31,13 +31,13 @@
 //   FAKE_STDOUT       payload printed in json / ansi-prefixed-json mode (default "[]"; json mode then lists one item in /trash)
 //   FAKE_TRASH_NAMES  json mode: comma list of file names `filesystem list /trash` shows (a permanent delete needs its item listed)
 //   FAKE_SLEEP_MS     delay before answering in json mode
-//   FAKE_PIDFILE      hang mode appends {role,pid,argv0} lines (child + grandchild)
+//   FAKE_PIDFILE      hang mode appends {role,pid,argv0} lines (child + grandchild); both exit once its folder is removed
 //   FAKE_CLI_VERSION  version text override for `version` (default: CLI 0.8.0 / SDK 0.21.0 text; set verbatim, e.g. "garbage")
 //   FAKE_HANG_VERSION 1 = `version` obeys FAKE_MODE (hang); otherwise it always prints version text
 //   FAKE_VERSION_BROKEN  fail | hang: `version` alone exits 1 or never answers; other commands follow FAKE_MODE
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const argv = process.argv.slice(2);
 const mode = process.env.FAKE_MODE ?? "json";
@@ -51,13 +51,15 @@ function hang() {
   if (process.env.FAKE_PIDFILE) {
     appendFileSync(process.env.FAKE_PIDFILE, JSON.stringify({ role: "child", pid: process.pid, argv0: argv[0] }) + "\n");
   }
+  // Both live only as long as the test's sandbox: whatever a test leaves running ends when it removes that folder.
+  const sandbox = process.env.FAKE_PIDFILE ? dirname(process.env.FAKE_PIDFILE) : "/";
   // Grandchild: ignores SIGTERM, stays in this process group.
-  const gc = spawn("sh", ["-c", 'trap "" TERM; while :; do sleep 1; done'], { stdio: "ignore" });
+  const gc = spawn("sh", ["-c", 'trap "" TERM; while [ -d "$1" ]; do sleep 0.2; done', "sh", sandbox], { stdio: "ignore" });
   if (process.env.FAKE_PIDFILE) {
     appendFileSync(process.env.FAKE_PIDFILE, JSON.stringify({ role: "grandchild", pid: gc.pid, argv0: argv[0] }) + "\n");
   }
   process.on("SIGTERM", () => { /* ignore, like a stubborn CLI */ });
-  setInterval(() => {}, 1000);
+  setInterval(() => { if (!existsSync(sandbox)) { gc.kill("SIGKILL"); process.exit(0); } }, 100);
 }
 
 const brokenVersion = isVersion ? process.env.FAKE_VERSION_BROKEN : undefined;
