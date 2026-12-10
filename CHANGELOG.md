@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.13.2 — 2026-12-10
 
 ### Dependencies
 - `cross-spawn` updated to a patched release (critical advisory about command injection on Windows).
