@@ -2047,8 +2047,13 @@ export async function main(options: MainOptions = {}) {
             throw new NeedsConfirmationError("drive_delete requires confirmed=true. Ask the user to confirm before deleting.");
           }
           const { path: deletePath, uid: deleteUid, seen } = deleteArgs;
+          // Outside model mode the listed item is part of what is approved (itemDigest: hashed, not shown). A code approved in a
+          // terminal is consumed by a later call, which resolves the item again: another item then does not match the approval.
+          // Model mode does not guarantee this: confirmed=true, or a question the client asked before this call, is not tied to
+          // an item, so a call by path deletes whatever single item is listed there when it runs.
+          const bound: Record<string, FieldValue> = apMode !== "model" && seen ? { itemDigest: digest(canonical([seen.target, seen.uid])) } : {};
           const denied = await requireApproval({
-            tool: name, effect: "irreversible", fields: fieldsOf({ path: deletePath, uid: deleteUid }),
+            tool: name, effect: "irreversible", fields: { ...fieldsOf({ path: deletePath, uid: deleteUid }), ...bound },
             ...(apMode !== "model" && deleteUid && !deletePath && seen ? { display: { item: seen.target } } : {}),
           }, true);
           if (denied) return denied;

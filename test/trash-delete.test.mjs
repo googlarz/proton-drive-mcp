@@ -3,6 +3,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createApprovalStore } from "../dist/utils/approvalStore.js";
 import { DriveService } from "../dist/services/drive.js";
 import { ACCEPT, withServer, writeTree, text } from "./helpers/approval-harness.mjs";
 
@@ -73,6 +75,7 @@ describe("drive_delete checks the target before asking", () => {
       const r = await ctx.call("drive_delete", { uid: "p1" });
       assert.ok(!r.isError, text(r));
       assert.match(ctx.messages[0], /\/photos-trash\/p\.jpg/);
+      assert.doesNotMatch(ctx.messages[0], /Digest/);
       assert.deepEqual(ctx.changes().map((c) => c.slice(0, 3)), [["filesystem", "delete", "/photos-trash/p.jpg"]]);
     }));
 });
@@ -98,4 +101,56 @@ describe("drive_delete checks the target again after the approval", () => {
       });
     });
   }
+});
+
+describe("drive_delete on the terminal route: the approval is for one item, not for a name", () => {
+  // No elicitation and no native dialog: the first call hands out a code, a later call consumes the approval.
+  function terminal(args, after, check) {
+    let file;
+    return withServer({ caps: {}, fakeMode: "tree", setup: (sb) => ({ FAKE_TREE: (file = writeTree(sb.dir, { "/trash": [item("a.txt", "t1")] })) }) }, async (ctx) => {
+      const first = await ctx.call("drive_delete", args);
+      const code = text(first).match(/\b[A-Z0-9]{4}-[A-Z0-9]{4}\b/)?.[0];
+      assert.ok(code, text(first));
+      createApprovalStore({ dir: join(ctx.dir, "approvals") }).approve(code);
+      if (after) writeFileSync(file, JSON.stringify({ "/trash": after, "/photos-trash": [] }));
+      await check(await ctx.call("drive_delete", args), ctx, code);
+    });
+  }
+
+  it("unchanged: the approved delete runs", () =>
+    terminal({ path: "/trash/a.txt" }, null, (r, ctx) => {
+      assert.ok(!r.isError, text(r));
+      assert.equal(ctx.changes().length, 1);
+    }));
+
+  for (const [label, args, after] of [
+    ["another item took the name", { path: "/trash/a.txt" }, [item("a.txt", "other")]],
+    ["the uid was renamed", { uid: "t1" }, [item("b.txt", "t1")]],
+  ]) {
+    it(`${label} after the approval: nothing is deleted, a new code is asked for`, () =>
+      terminal(args, after, (r, ctx, code) => {
+        assert.equal(r.isError, true);
+        assert.match(text(r), /needs the user's approval/);
+        assert.ok(!text(r).includes(code));
+        assert.deepEqual(ctx.changes(), []);
+      }));
+  }
+});
+
+describe("drive_delete needs a uid in the listing", () => {
+  const NO_UID = { name: "a.txt", type: "file" };
+
+  it("a listing without one is refused before any delete", async () => {
+    const calls = [];
+    const drive = new DriveService(async (args) => { calls.push(args); return args[1] === "list" ? [NO_UID] : []; });
+    await assert.rejects(drive.delete("/trash/a.txt"), /no uid.*Nothing was deleted/);
+    assert.deepEqual(calls.filter((c) => c[1] !== "list"), []);
+  });
+
+  it("and before anyone is asked", () =>
+    withServer({ ...tree({ "/trash": [NO_UID] }), replies: [ACCEPT] }, async (ctx) => {
+      assert.match(text(await ctx.call("drive_delete", { path: "/trash/a.txt" })), /no uid/);
+      assert.equal(ctx.asked, 0);
+      assert.deepEqual(ctx.changes(), []);
+    }));
 });

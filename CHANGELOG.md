@@ -7,7 +7,8 @@
 
 ### Fixed
 - `drive_delete` (and `proton-drive-cli delete`) by `uid` alone now finds items in `/photos-trash/`, not only `/trash/`. It still refuses unless exactly one item has that name there.
-- `drive_delete` refuses an item that is not listed, shares its name or has a control character in it before asking anyone, not after the approval. It checks again after the approval and deletes nothing if the item is no longer the only one listed under that name; in `human` and `strict` mode also nothing if the path or uid now means a different item (`approval_changed`).
+- `drive_delete` refuses an item that is not listed, shares its name or has a control character in it before asking anyone, not after the approval. It checks again after the approval and deletes nothing if the item is no longer the only one listed under that name. An item the trash listing gives no uid for is now refused.
+- In `human` and `strict` mode the approval of `drive_delete` is bound to the listed item, not only to the path or uid in the call: if that now means a different item, nothing is deleted (`approval_changed` after a dialog; a new approval code on the terminal route, where an item swapped under the same name was deleted). `model` mode does not guarantee this: a call by path deletes whatever single item is listed there when it runs, even if that is not the one a question showed.
 - `drive_empty_trash` gets the full 10 minutes in every approval mode. In `human` and `strict` mode the limit grew only with the number of top-level items, so emptying one large folder could be interrupted.
 - README upload, download and sync-plan examples use local paths that are accepted; relative paths such as `./dist` are refused.
 

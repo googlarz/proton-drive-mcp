@@ -523,6 +523,10 @@ export class DriveService {
       const other = found.target.startsWith("/photos-trash/") ? "" : ", or empty the whole trash (drive_empty_trash), which permanently deletes everything in /trash";
       throw new Error(`The trashed item with uid ${uid} has a tab, line break or other control character in its name, so it cannot be deleted on its own here. Nothing was deleted. Delete it in the Proton Drive web or desktop app${other}.`);
     }
+    // The approval is bound to the uid: without one a later item of the same name could not be told apart from this one.
+    if (!found.uid) {
+      throw new Error(`The trash listing gives no uid for ${found.target}, so this item cannot be told apart from another one with the same name. Nothing was deleted. Delete it in the Proton Drive web or desktop app.`);
+    }
     // Checked again after resolving: a uid takes its path from the listed name, which another client may have set to "..".
     return { ...found, target: validateTrashPath(found.target) };
   }
