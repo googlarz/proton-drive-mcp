@@ -1678,11 +1678,11 @@ export async function main(options: MainOptions = {}) {
   // Aborted once the client is gone: a dialog still on screen then closes and cannot approve anything.
   const clientGone = new AbortController();
   const nativeDialog = nativeDialogEnabled(process.env, options.dialog?.platform ?? process.platform)
-    ? async (text: string, signal?: AbortSignal) => {
+    ? async (text: string, signal?: AbortSignal, allowLabel?: string) => {
         const elapsed = options.dialog?.elapsedMs ?? Date.now() - (callContext.getStore()?.startedAt ?? Date.now());
         const seconds = dialogTimeoutSeconds(process.env, elapsed);
         if (seconds === null) return "error" as const; // too late in the call to ask on screen: the terminal route
-        return askMacDialog(text, { seconds, signal: signal ? AbortSignal.any([signal, clientGone.signal]) : clientGone.signal, exec: options.dialog?.exec });
+        return askMacDialog(text, { seconds, signal: signal ? AbortSignal.any([signal, clientGone.signal]) : clientGone.signal, exec: options.dialog?.exec, allowLabel });
       }
     : undefined;
   const gate = new ApprovalGate({

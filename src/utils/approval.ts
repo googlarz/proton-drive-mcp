@@ -212,6 +212,17 @@ function mustShowEveryItem(op: Operation): boolean {
     ["fileConflictStrategy", "folderConflictStrategy", "conflictStrategy"].some((k) => ["replace", "remove", "create-new-revision"].includes(op.fields[k] as string));
 }
 
+/** The name of the Allow button: what it does, from a fixed list keyed by tool and effect; never taken from the request. */
+export function allowLabel(op: Operation): string {
+  switch (op.tool) {
+    case "drive_share_set_url": return op.fields.replacesExistingLink === true ? "Replace link" : "Create link";
+    case "drive_share_invite": return "Send invitation";
+    case "drive_share_remove_url": return "Remove link";
+    case "drive_delete": case "drive_empty_trash": return "Delete permanently";
+    default: return "Allow";
+  }
+}
+
 /** What the client's dialog shows: every list is written out when every item must be seen. */
 export function approvalSummary(op: Operation): string {
   return renderOperation(op, mustShowEveryItem(op) ? NO_CUT : DEFAULT_CUT);
@@ -355,7 +366,7 @@ export interface GateInit {
   mode: ApprovalMode;
   elicit?: Elicit;
   /** The server's own dialog (macOS), used only when the client cannot elicit. */
-  native?: (text: string, signal?: AbortSignal) => Promise<DialogAnswer>;
+  native?: (text: string, signal?: AbortSignal, allowLabel?: string) => Promise<DialogAnswer>;
   /** Read when needed, not at construction (the server creates it lazily). */
   store?: ApprovalStoreLike;
   /** Why the store cannot be used (set by the server when its folder is misconfigured); worded to the model as a server problem. */
@@ -502,7 +513,7 @@ export class ApprovalGate {
     const now = this.now();
     let answer: DialogAnswer;
     this.promptOpen = true;
-    try { answer = await native(text, signal); } catch { answer = "error"; } finally { this.promptOpen = false; }
+    try { answer = await native(text, signal, allowLabel(op)); } catch { answer = "error"; } finally { this.promptOpen = false; }
     if (answer === "accept" && !signal?.aborted) {
       this.discardRecords(op, hash);
       return { ok: true, channel: "dialog", opHash: hash };

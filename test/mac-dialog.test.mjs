@@ -9,8 +9,8 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { askMacDialog, nativeDialogEnabled, dialogTimeoutSeconds, OSASCRIPT, DIALOG_TITLE, DIALOG_SCRIPT } from "../dist/utils/macDialog.js";
-import { ApprovalGate, renderOperation, dialogText, dialogLines, DIALOG_MAX_LINES, TOOL_TITLES, opHash, MAX_DECLINES_PER_MINUTE } from "../dist/utils/approval.js";
+import { askMacDialog, nativeDialogEnabled, dialogTimeoutSeconds, OSASCRIPT, DIALOG_TITLE, DIALOG_SCRIPT, RICH_DIALOG_SCRIPT } from "../dist/utils/macDialog.js";
+import { ApprovalGate, allowLabel, renderOperation, dialogText, dialogLines, DIALOG_MAX_LINES, TOOL_TITLES, opHash, MAX_DECLINES_PER_MINUTE } from "../dist/utils/approval.js";
 import { describeOperation } from "../dist/utils/describeOperation.js";
 import { makeSandbox, fakeEnv, nonVersionCalls } from "./helpers/mcp-client.mjs";
 import { changes, text } from "./helpers/approval-harness.mjs";
@@ -59,8 +59,8 @@ describe("macDialog: how osascript is run", () => {
     await askMacDialog("plain", { seconds: 20, exec: r.exec });
     assert.equal(OSASCRIPT, "/usr/bin/osascript");
     assert.deepEqual(r.calls[0].file, OSASCRIPT);
-    assert.deepEqual(r.calls[0].args, ["-e", DIALOG_SCRIPT, DIALOG_TITLE, "55", evil]);
-    assert.deepEqual(r.calls[1].args, ["-e", DIALOG_SCRIPT, DIALOG_TITLE, "20", "plain"]);
+    assert.deepEqual(r.calls[0].args, ["-l", "JavaScript", "-e", RICH_DIALOG_SCRIPT, DIALOG_TITLE, "55", evil, "Allow"]);
+    assert.deepEqual(r.calls[1].args, ["-l", "JavaScript", "-e", RICH_DIALOG_SCRIPT, DIALOG_TITLE, "20", "plain", "Allow"]);
     assert.ok(!r.calls[0].options.shell);
     assert.equal(r.calls[0].options.killSignal, "SIGKILL");
     assert.equal(r.calls[0].options.timeout, 65_000);
@@ -72,6 +72,57 @@ describe("macDialog: how osascript is run", () => {
     assert.match(DIALOG_SCRIPT, /display dialog \(item 3 of argv\) with title \(item 1 of argv\)/);
     assert.match(DIALOG_SCRIPT, /buttons \{"Don't Allow", "Allow"\} default button "Don't Allow" cancel button "Don't Allow" with icon caution giving up after \(\(item 2 of argv\) as integer\)/);
     assert.doesNotMatch(DIALOG_SCRIPT, /\btell\b|System Events|Finder|do shell script/i);
+  });
+
+
+  it("the Allow button is named by tool, and only trashing for good says delete", () => {
+    const op = (tool, effect, fields = {}) => ({ tool, effect, fields });
+    assert.equal(allowLabel(op("drive_share_set_url", "outward", { replacesExistingLink: false })), "Create link");
+    assert.equal(allowLabel(op("drive_share_set_url", "outward", { replacesExistingLink: true })), "Replace link");
+    assert.equal(allowLabel(op("drive_share_invite", "outward")), "Send invitation");
+    assert.equal(allowLabel(op("drive_empty_trash", "irreversible")), "Delete permanently");
+    for (const t of ["drive_invitation_reject", "drive_share_leave", "drive_write_file", "drive_download"]) assert.equal(allowLabel(op(t, "irreversible")), "Allow", t);
+  });
+
+  it("the rich script only reads its arguments: no shell, no file access, no other app", () => {
+    assert.doesNotMatch(RICH_DIALOG_SCRIPT, /doShellScript|NSTask|System Events|Finder|NSFileManager|NSURL|NSWorkspace|eval\(/);
+    assert.match(RICH_DIALOG_SCRIPT, /buttonWithTitleTargetAction\("Don't Allow", act, 'deny:'\); deny\.keyEquivalent = '\\r'/);
+    assert.doesNotMatch(RICH_DIALOG_SCRIPT, /writeToFile|shotPath/);
+  });
+
+  it("when the rich dialog cannot run, the plain one is shown; a real answer is never repeated", async () => {
+    const calls = [];
+    const exec = (file, args, options, cb) => { calls.push(args); const f = fail(1, "boom"); if (calls.length === 1) setImmediate(() => cb(f.err, "", f.stderr)); else setImmediate(() => cb(null, "Don't Allow\tfalse\n", "")); return { kill() {} }; };
+    assert.equal(await askMacDialog("x", { seconds: 30, exec }), "decline");
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1], ["-e", DIALOG_SCRIPT, DIALOG_TITLE, "30", "x"]);
+    const once = runner({ stdout: "Allow\tfalse\n" });
+    assert.equal(await askMacDialog("x", { seconds: 30, exec: once.exec }), "accept");
+    assert.equal(once.calls.length, 1);
+  });
+
+  it("the embedded script equals scripts/rich-dialog.jxa.js minus the render hook", () => {
+    const src = readFileSync(fileURLToPath(new URL("../scripts/rich-dialog.jxa.js", import.meta.url)), "utf8")
+      .replace(/  \/\/ RENDER-START[\s\S]*?\/\/ RENDER-END\n/, "").replace(", shotPath = argv[4] || ''", "").replace(/\n$/, "");
+    assert.equal(RICH_DIALOG_SCRIPT, src);
+  });
+
+  it("the plain dialog replaces the rich one only when it failed at once", async () => {
+    let t = 1_000_000; const realNow = Date.now; Date.now = () => t;
+    try {
+      const calls = [];
+      const exec = (file, args, options, cb) => { calls.push(args); t += calls.length === 1 ? 20_000 : 0; const f = fail(1, "boom"); setImmediate(() => cb(f.err, "", f.stderr)); return { kill() {} }; };
+      assert.equal(await askMacDialog("x", { seconds: 30, exec }), "error");
+      assert.equal(calls.length, 1, "a failure after the window was up must not open a second dialog");
+    } finally { Date.now = realNow; }
+  });
+
+  it("the rich script compiles (osacompile only, nothing is run)", { skip: !existsSync("/usr/bin/osacompile") }, () => {
+    const dir = mkdtempSync(join(tmpdir(), "pdmcp-jxa-"));
+    try {
+      writeFileSync(join(dir, "s.js"), RICH_DIALOG_SCRIPT);
+      execFileSync("/usr/bin/osacompile", ["-l", "JavaScript", "-o", join(dir, "s.scpt"), join(dir, "s.js")], { stdio: "pipe" });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   it("the script compiles (osacompile only, nothing is run)", { skip: !existsSync("/usr/bin/osacompile") }, () => {
@@ -419,20 +470,21 @@ describe("server wiring (injected runner)", { concurrency: 4 }, () => {
     assert.ok(!r.isError, text(r));
     assert.equal(c.dialogs().length, 1);
     assert.equal(c.dialogs()[0].file, "/usr/bin/osascript");
-    assert.match(c.dialogs()[0].args.at(-1), /^Permanently delete everything in the trash\..*\n\ndrive_empty_trash: /s);
-    assert.ok(["44", "45"].includes(c.dialogs()[0].args[3]), c.dialogs()[0].args[3]);
+    assert.match(c.dialogs()[0].args[6], /^Permanently delete everything in the trash\..*\n\ndrive_empty_trash: /s);
+    assert.equal(c.dialogs()[0].args[7], "Delete permanently");
+    assert.ok(["44", "45"].includes(c.dialogs()[0].args[5]), c.dialogs()[0].args[5]);
     assert.equal(c.changes().length, 1);
     assert.equal(c.audit().at(-1).approval.channel, "dialog");
   }));
 
   it("PROTON_DRIVE_DIALOG_TIMEOUT reaches the dialog, clamped", () => withDialogServer({ env: { PROTON_DRIVE_DIALOG_TIMEOUT: "500" } }, async (c) => {
     await c.call(...EMPTY);
-    assert.equal(c.dialogs()[0].args[3], "110");
+    assert.equal(c.dialogs()[0].args[5], "110");
   }));
 
   it("time spent before the question comes out of the dialog's budget", () => withDialogServer({ env: { FAKE_SLEEP_MS: "2000" } }, async (c) => {
     await c.call(...EMPTY);
-    const seconds = Number(c.dialogs()[0].args[3]);
+    const seconds = Number(c.dialogs()[0].args[5]);
     assert.ok(seconds >= 10 && seconds <= 43, String(seconds));
   }));
 
@@ -446,7 +498,7 @@ describe("server wiring (injected runner)", { concurrency: 4 }, () => {
 
   it("exactly 20 s left: the dialog is still shown, for 20 s", () => withDialogServer({ env: { FAKE_ELAPSED_MS: "25000" } }, async (c) => {
     assert.ok(!(await c.call(...EMPTY)).isError);
-    assert.equal(c.dialogs()[0].args[3], "20");
+    assert.equal(c.dialogs()[0].args[5], "20");
   }));
 
   for (const [mode, code] of [["deny", /declined/], ["gaveup", /without an answer/], ["nogui", /proton-drive-cli approve/]]) {
