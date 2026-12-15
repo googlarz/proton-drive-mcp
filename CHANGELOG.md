@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.14.0 — 2026-12-15
+
+### Changed
+- The macOS approval window is redesigned. It shows the plain sentence as a heading, a coloured bar saying what the action does (red for permanent, orange for visible to other people), every field of the request in a labelled card (nothing is left out, long paths wrap in full), a countdown bar, and the name of the tool. "Don't Allow" is the default button; Escape also refuses.
+- The Allow button is named by what it does: "Create link", "Replace link", "Send invitation", "Remove link", "Delete permanently" (only for `drive_delete` and `drive_empty_trash`), otherwise "Allow". The name comes from a fixed list in the server, never from the request.
+- If the new window cannot start, the previous plain dialog is shown instead. If it is too tall for the screen, the plain dialog is used too.
+
+### Not changed
+- What is asked, what is hashed and what approves: unchanged. Only a click on Allow approves. You cannot yet change a link's expiry or add a password inside the window.
+
 ## 1.13.2 — 2026-12-10
 
 ### Dependencies
