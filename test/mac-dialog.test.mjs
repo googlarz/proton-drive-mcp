@@ -9,8 +9,8 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { askMacDialog, nativeDialogEnabled, dialogTimeoutSeconds, OSASCRIPT, DIALOG_TITLE, DIALOG_SCRIPT, RICH_DIALOG_SCRIPT } from "../dist/utils/macDialog.js";
-import { ApprovalGate, allowLabel, renderOperation, dialogText, dialogLines, DIALOG_MAX_LINES, TOOL_TITLES, opHash, MAX_DECLINES_PER_MINUTE } from "../dist/utils/approval.js";
+import { askMacDialog, nativeDialogEnabled, dialogTimeoutSeconds, OSASCRIPT, DIALOG_TITLE, DIALOG_SCRIPT, RICH_DIALOG_SCRIPT, LINK_RESULT_SCRIPT, generateLinkPassword, showLinkResult } from "../dist/utils/macDialog.js";
+import { ApprovalGate, allowLabel, windowControls, renderOperation, dialogText, dialogLines, DIALOG_MAX_LINES, TOOL_TITLES, opHash, MAX_DECLINES_PER_MINUTE } from "../dist/utils/approval.js";
 import { describeOperation } from "../dist/utils/describeOperation.js";
 import { makeSandbox, fakeEnv, nonVersionCalls } from "./helpers/mcp-client.mjs";
 import { changes, text } from "./helpers/approval-harness.mjs";
@@ -59,8 +59,8 @@ describe("macDialog: how osascript is run", () => {
     await askMacDialog("plain", { seconds: 20, exec: r.exec });
     assert.equal(OSASCRIPT, "/usr/bin/osascript");
     assert.deepEqual(r.calls[0].file, OSASCRIPT);
-    assert.deepEqual(r.calls[0].args, ["-l", "JavaScript", "-e", RICH_DIALOG_SCRIPT, DIALOG_TITLE, "55", evil, "Allow"]);
-    assert.deepEqual(r.calls[1].args, ["-l", "JavaScript", "-e", RICH_DIALOG_SCRIPT, DIALOG_TITLE, "20", "plain", "Allow"]);
+    assert.deepEqual(r.calls[0].args, ["-l", "JavaScript", "-e", RICH_DIALOG_SCRIPT, DIALOG_TITLE, "55", evil, "Allow", '{"password":false,"noScroll":false}']);
+    assert.deepEqual(r.calls[1].args, ["-l", "JavaScript", "-e", RICH_DIALOG_SCRIPT, DIALOG_TITLE, "20", "plain", "Allow", '{"password":false,"noScroll":false}']);
     assert.ok(!r.calls[0].options.shell);
     assert.equal(r.calls[0].options.killSignal, "SIGKILL");
     assert.equal(r.calls[0].options.timeout, 65_000);
@@ -99,12 +99,6 @@ describe("macDialog: how osascript is run", () => {
     const once = runner({ stdout: "Allow\tfalse\n" });
     assert.equal(await askMacDialog("x", { seconds: 30, exec: once.exec }), "accept");
     assert.equal(once.calls.length, 1);
-  });
-
-  it("the embedded script equals scripts/rich-dialog.jxa.js minus the render hook", () => {
-    const src = readFileSync(fileURLToPath(new URL("../scripts/rich-dialog.jxa.js", import.meta.url)), "utf8")
-      .replace(/  \/\/ RENDER-START[\s\S]*?\/\/ RENDER-END\n/, "").replace(", shotPath = argv[4] || ''", "").replace(/\n$/, "");
-    assert.equal(RICH_DIALOG_SCRIPT, src);
   });
 
   it("the plain dialog replaces the rich one only when it failed at once", async () => {
@@ -465,6 +459,44 @@ describe("server wiring (injected runner)", { concurrency: 4 }, () => {
   }
   const EMPTY = ["drive_empty_trash", { confirmed: true }];
 
+  it("set_url: an expiry and a password chosen in the window are applied, and the audit says so", () => withDialogServer({ env: { FAKE_DIALOG: "allow-extras", FAKE_STDOUT: JSON.stringify({ url: "https://drive.proton.me/urls/FAKE#x", role: "viewer" }) } }, async (c) => {
+    const tomorrow = new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10);
+    const r = await c.call("drive_share_set_url", { path: "/my-files/a.txt", role: "viewer", confirmed: true });
+    assert.ok(!r.isError, text(r));
+    const rich = c.dialogs().find((d) => d.args?.[3]?.includes("run(argv)") && d.args[7] === "Create link");
+    assert.ok(rich, "the window asks with the Create link label");
+    const offered = JSON.parse(rich.args[8]);
+    assert.equal(offered.password, true);
+    assert.ok(offered.expiry.some(([, v]) => v === tomorrow));
+    const [change] = c.changes();
+    assert.ok(change.includes("--expiration") && change.includes(tomorrow), JSON.stringify(change));
+    const at = change.indexOf("--password");
+    assert.ok(at > 0 && /^[A-Za-z2-9]{16}$/.test(change[at + 1]), "a generated password was passed");
+    assert.match(text(r), new RegExp(change[at + 1]));
+    assert.equal(c.audit().at(-1).approval.adjusted, "expiration+password");
+    assert.doesNotMatch(JSON.stringify(c.audit()), new RegExp(change[at + 1]), "the password is not in the audit log");
+    const shown = c.dialogs().filter((d) => d.args?.[3]?.includes("Link created"));
+    assert.equal(shown.length, 1, "the result window opens once");
+    assert.ok(!JSON.stringify(shown[0].args.slice(4)).includes("FAKE#x"), "the link is not on the command line");
+    const sent = c.dialogs().find((d) => d.event === "stdin");
+    assert.equal(JSON.parse(sent.data).url, "https://drive.proton.me/urls/FAKE#x");
+    assert.equal(JSON.parse(sent.data).protected, true);
+  }));
+
+  it("set_url: a window that offered nothing and still returns settings is not an answer: nothing runs", () => withDialogServer({ env: { FAKE_DIALOG: "allow-forged" } }, async (c) => {
+    const r = await c.call("drive_share_set_url", { path: "/my-files/a.txt", role: "viewer", expiration: "2026-12-16", password: "mine-1234", confirmed: true });
+    assert.equal(c.changes().length, 0, text(r));
+  }));
+
+  it("set_url: a value that was never offered is ignored and the call runs as asked", () => withDialogServer({ env: { FAKE_DIALOG: "allow-forged" } }, async (c) => {
+    const r = await c.call("drive_share_set_url", { path: "/my-files/a.txt", role: "viewer", confirmed: true });
+    assert.ok(!r.isError, text(r));
+    const [change] = c.changes();
+    assert.equal(change.includes("--expiration"), false, "2099-01-01 was never offered");
+    const at = change.indexOf("--password");
+    assert.ok(at > 0, "a password was offered and ticked, so it is applied");
+  }));
+
   it("Allow: the same call runs, audited as channel dialog", () => withDialogServer({}, async (c) => {
     const r = await c.call(...EMPTY);
     assert.ok(!r.isError, text(r));
@@ -543,5 +575,84 @@ describe("server wiring (injected runner)", { concurrency: 4 }, () => {
       assert.equal(c.requests[0].requestedSchema.properties.approve.default, false);
       assert.equal(c.dialogs().length, 0);
     });
+  });
+});
+
+describe("macDialog 1.14.1: link controls, tightening only", () => {
+  const NOW = Date.parse("2026-12-15T10:00:00Z");
+  const op = (fields) => ({ tool: "drive_share_set_url", effect: "outward", fields });
+  it("offers only expiries at least a whole day before the one asked for, and a password only when none was asked for", () => {
+    const none = windowControls(op({ expiration: null, passwordDigest: null }), NOW);
+    assert.deepEqual(none.expiry.map(([, v]) => v), [null, "2026-12-16", "2026-12-22", "2027-01-14", "2027-03-15"]);
+    assert.match(none.expiry[1][0], /^Until 2026-12-16 \(about 1 day\)$/);
+    assert.equal(none.password, true);
+    const asked = windowControls(op({ expiration: "2026-12-30", passwordDigest: "abc" }), NOW);
+    assert.deepEqual(asked.expiry.map(([, v]) => v), [null, "2026-12-16", "2026-12-22"]);
+    assert.equal(asked.expiry[0][0], "As requested: 2026-12-30");
+    assert.equal(asked.password, false);
+    assert.equal(windowControls(op({ expiration: "2026-12-16", passwordDigest: null }), NOW).expiry, undefined, "not a whole day before: no offer");
+    assert.equal(windowControls(op({ expiration: "2026-12-16T03:00", passwordDigest: null }), NOW).expiry, undefined, "a time of day does not make a day looser");
+    for (const timed of ["2026-12-30T23:00", "2026-12-20T00:00:00+14:00", "2026-12-30junk"]) assert.equal(windowControls(op({ expiration: timed, passwordDigest: null }), NOW).expiry, undefined, timed);
+    const late = windowControls(op({ expiration: null, passwordDigest: null }), Date.parse("2026-12-15T23:59:00Z"));
+    assert.deepEqual(late.expiry.map(([, v]) => v), [null, "2026-12-22", "2027-01-14", "2027-03-15"], "no offer for a day that starts in a minute");
+    for (const bad of ["not a date", "12/30/2026", "2026-13-45x", "", "tomorrow"]) assert.equal(windowControls(op({ expiration: bad, passwordDigest: null }), NOW).expiry, undefined, bad);
+    assert.equal(windowControls(op({ expiration: "2020-01-01", passwordDigest: null }), NOW).expiry, undefined, "a date in the past");
+    assert.deepEqual(windowControls({ tool: "drive_share_invite", effect: "outward", fields: {} }, NOW), { noScroll: true });
+    assert.equal(windowControls({ tool: "drive_rename", effect: "reversible", fields: {} }, NOW).noScroll, false);
+    assert.equal(windowControls({ tool: "drive_delete", effect: "irreversible", fields: {} }, NOW).noScroll, true, "lists that must be seen in full are never put in a scroll box");
+  });
+
+  it("only an offered value comes back, and a password only if it was offered", async () => {
+    const run = async (stdout, controls) => {
+      const r = runner({ stdout });
+      const answer = await askMacDialog("x", { seconds: 30, exec: r.exec, controls });
+      return { answer, extras: controls.extras, args: r.calls[0].args };
+    };
+    const offer = () => ({ expiry: [["As requested", null], ["In 7 days", "2026-12-22"]], password: true });
+    let r = await run('Allow\tfalse\t{"expiration":"2026-12-22","password":true}\n', offer());
+    assert.equal(r.answer, "accept"); assert.deepEqual(r.extras, { expiration: "2026-12-22", password: true });
+    assert.deepEqual(JSON.parse(r.args[8]), { expiry: [["As requested", null], ["In 7 days", "2026-12-22"]], password: true, noScroll: false });
+    r = await run('Allow\tfalse\t{"expiration":"2099-01-01","password":true}\n', { expiry: offer().expiry, password: false });
+    assert.deepEqual(r.extras, {}, "a value that was not offered is dropped");
+    r = await run('Allow\tfalse\t{"expiration":"2026-12-22"}\n', { password: false });
+    assert.equal(r.answer, "error", "no expiry was offered");
+    r = await run('Allow\tfalse\t{"expiration":"2026-12-22"}\n', { noScroll: true });
+    assert.equal(r.answer, "error", "extras when nothing was offered are not an answer");
+    r = await run("Allow\tfalse\t{not json}\n", offer());
+    assert.equal(r.answer, "error");
+    r = await run('Don\'t Allow\tfalse\t{"password":true}\n', offer());
+    assert.equal(r.answer, "error", "extras only ever come with Allow");
+  });
+
+  it("only one result window is open at a time", () => {
+    const killed = []; const mk = (n) => () => ({ kill() { killed.push(n); }, stdin: { end() {}, on() {} } });
+    const before = process.listenerCount("exit");
+    showLinkResult("u1", undefined, false, mk(1)); showLinkResult("u2", undefined, false, mk(2));
+    assert.deepEqual(killed, [1], "the first window was closed when the second opened");
+    for (let i = 0; i < 12; i++) showLinkResult("u", undefined, false, mk(10 + i));
+    assert.ok(process.listenerCount("exit") - before <= 14);
+  });
+
+  it("generated passwords are 16 characters without look-alikes", () => {
+    for (let i = 0; i < 50; i++) assert.match(generateLinkPassword(), /^[A-HJKMNP-Za-hjkmnp-z2-9]{16}$/);
+  });
+
+  it("the result window gets the link on stdin, not on the command line, and cleans up after itself", () => {
+    const calls = []; let written; let cb; let listeners = process.listenerCount("exit");
+    const exec = (f, args, o, c) => { calls.push(args); cb = c; return { kill() {}, stdin: { end: (d) => { written = d; }, on() {} } }; };
+    showLinkResult("https://drive.proton.me/urls/X#y", "pw", true, exec);
+    assert.deepEqual(calls[0], ["-l", "JavaScript", "-e", LINK_RESULT_SCRIPT, DIALOG_TITLE, "120"]);
+    assert.ok(!calls[0].slice(4).some((a) => a.includes("pw") || a.includes("urls/X")), "nothing secret in argv");
+    assert.deepEqual(JSON.parse(written), { url: "https://drive.proton.me/urls/X#y", password: "pw", protected: true });
+    assert.equal(process.listenerCount("exit"), listeners + 1);
+    cb(null, "", "");
+    assert.equal(process.listenerCount("exit"), listeners, "the exit listener is removed when the window ends");
+    assert.doesNotMatch(LINK_RESULT_SCRIPT, /doShellScript|NSTask|System Events|writeToFile|eval\(/);
+  });
+
+  it("both embedded scripts equal their sources minus the render hook", () => {
+    const strip = (f, extra) => readFileSync(fileURLToPath(new URL(`../scripts/${f}`, import.meta.url)), "utf8").replace(/  \/\/ RENDER-START[\s\S]*?\/\/ RENDER-END\n/g, "").replace(extra, "").replace(/\n$/, "");
+    assert.equal(RICH_DIALOG_SCRIPT, strip("rich-dialog.jxa.js", ", shotPath = argv[5] || ''"));
+    assert.equal(LINK_RESULT_SCRIPT, strip("link-result.jxa.js", ""));
   });
 });

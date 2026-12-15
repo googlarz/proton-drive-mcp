@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { canonical } from "./audit.js";
 import { describeOperation } from "./describeOperation.js";
-import type { DialogAnswer } from "./macDialog.js";
+import type { DialogAnswer, DialogControls, DialogExtras } from "./macDialog.js";
 import { showValueStrict } from "./text.js";
 import { splitRemotePath } from "../services/drive.js";
 
@@ -212,6 +212,33 @@ function mustShowEveryItem(op: Operation): boolean {
     ["fileConflictStrategy", "folderConflictStrategy", "conflictStrategy"].some((k) => ["replace", "remove", "create-new-revision"].includes(op.fields[k] as string));
 }
 
+const EXPIRY_DAYS = [1, 7, 30, 90];
+const DAY_MS = 86_400_000;
+const PLAIN_DAY = /^\d{4}-\d{2}-\d{2}$/;
+const isoDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+/**
+ * What the approval window offers besides yes and no. For a public link: a shorter expiry than the one asked for, and a
+ * password when none was asked for. Only ever stricter than the request, and checked conservatively: how the CLI reads a
+ * bare date (UTC or local) is not known, so an offer must be at least a whole day before the day asked for, and a request
+ * that is not a plain ISO date gets no expiry offers at all. The values are the server's own, so what comes back can be
+ * checked against what was offered. `noScroll`: operations that must show every item never put a list in a scroll box.
+ */
+export function windowControls(op: Operation, nowMs: number): DialogControls {
+  const noScroll = mustShowEveryItem(op);
+  if (op.tool !== "drive_share_set_url") return { noScroll };
+  const asked = op.fields.expiration;
+  const expiry: Array<[string, string | null]> = [[typeof asked === "string" ? `As requested: ${PLAIN_DAY.test(asked) ? asked : "see the request"}` : "As requested: no expiry", null]];
+  const askedDay = typeof asked === "string" ? (PLAIN_DAY.test(asked) ? Date.parse(asked) : NaN) : Infinity;
+  if (!Number.isNaN(askedDay)) {
+    for (const d of EXPIRY_DAYS) {
+      const day = isoDay(nowMs + d * DAY_MS);
+      // Not a day that starts within 12 hours: "about 1 day" must not be a few minutes (and a bare date may be read in any time zone).
+      if (Date.parse(day) - nowMs >= DAY_MS / 2 && Date.parse(day) <= askedDay - DAY_MS) expiry.push([`Until ${day} (about ${d} day${d === 1 ? "" : "s"})`, day]);
+    }
+  }
+  return { ...(expiry.length > 1 ? { expiry } : {}), password: op.fields.passwordDigest === null || op.fields.passwordDigest === undefined, noScroll };
+}
+
 /** The name of the Allow button: what it does, from a fixed list keyed by tool and effect; never taken from the request. */
 export function allowLabel(op: Operation): string {
   switch (op.tool) {
@@ -353,7 +380,7 @@ export interface ApprovalStoreLike {
 }
 
 export type ApprovalResult =
-  | { ok: true; channel: "elicitation" | "dialog" | "cli" | "model"; opHash: string; code?: string }
+  | { ok: true; channel: "elicitation" | "dialog" | "cli" | "model"; opHash: string; code?: string; /** dialog only: a stricter setting the user chose in the window */ adjust?: DialogExtras }
   | { ok: false; code: "approval_required" | "approval_declined" | "approval_unavailable"; message: string; opHash: string };
 
 export interface RequireOptions {
@@ -366,7 +393,7 @@ export interface GateInit {
   mode: ApprovalMode;
   elicit?: Elicit;
   /** The server's own dialog (macOS), used only when the client cannot elicit. */
-  native?: (text: string, signal?: AbortSignal, allowLabel?: string) => Promise<DialogAnswer>;
+  native?: (text: string, signal?: AbortSignal, allowLabel?: string, controls?: DialogControls) => Promise<DialogAnswer>;
   /** Read when needed, not at construction (the server creates it lazily). */
   store?: ApprovalStoreLike;
   /** Why the store cannot be used (set by the server when its folder is misconfigured); worded to the model as a server problem. */
@@ -513,10 +540,11 @@ export class ApprovalGate {
     const now = this.now();
     let answer: DialogAnswer;
     this.promptOpen = true;
-    try { answer = await native(text, signal, allowLabel(op)); } catch { answer = "error"; } finally { this.promptOpen = false; }
+    const controls = windowControls(op, this.now());
+    try { answer = await native(text, signal, allowLabel(op), controls); } catch { answer = "error"; } finally { this.promptOpen = false; }
     if (answer === "accept" && !signal?.aborted) {
       this.discardRecords(op, hash);
-      return { ok: true, channel: "dialog", opHash: hash };
+      return { ok: true, channel: "dialog", opHash: hash, ...(controls?.extras && Object.keys(controls.extras).length ? { adjust: controls.extras } : {}) };
     }
     if (answer === "decline") {
       this.declinedAt.push(now);

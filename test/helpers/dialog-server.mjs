@@ -16,10 +16,12 @@ const exec = (file, args, options, callback) => {
     return { kill() { appendFileSync(process.env.FAKE_DIALOG_LOG, JSON.stringify({ event: "killed" }) + "\n"); clearInterval(open); done(null, "Allow\tfalse\n"); } };
   }
   if (mode === "allow") done(null, "Allow\tfalse\n");
+  else if (mode === "allow-extras") done(null, `Allow\tfalse\t${JSON.stringify({ expiration: new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10), password: true })}\n`);
+  else if (mode === "allow-forged") done(null, `Allow\tfalse\t${JSON.stringify({ expiration: "2099-01-01", password: true })}\n`);
   else if (mode === "deny") done(Object.assign(new Error("failed"), { code: 1 }), "", "0:1: execution error: User cancelled. (-128)\n");
   else if (mode === "gaveup") done(null, "\ttrue\n");
   else done(Object.assign(new Error("failed"), { code: 1 }), "", "0:1: execution error: No user interaction allowed. (-1713)\n");
-  return { kill() {} };
+  return { kill() {}, stdin: { end: (d) => appendFileSync(process.env.FAKE_DIALOG_LOG, JSON.stringify({ event: "stdin", data: d }) + "\n"), on() {} } };
 };
 
 const elapsedMs = process.env.FAKE_ELAPSED_MS === undefined ? undefined : Number(process.env.FAKE_ELAPSED_MS);

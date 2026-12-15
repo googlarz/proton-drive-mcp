@@ -59,7 +59,7 @@ import { snapshotBeforeOverwrite, snapshotLocalBeforeOverwrite, snapshotEnabled,
 import { AuditLog, auditLogInside, redactArgs, canonical, type AuditEntry } from "./utils/audit.js";
 import { ApprovalGate, NO_RETRY, approvalSummary, opHash, requiresApproval, resolveApprovalMode, terminalSummary, underPhotos, underShared, type ApprovalMode, type Effect, type Elicit, type ElicitResult, type FieldValue, type GateContext, type Operation } from "./utils/approval.js";
 import { createApprovalStore, resolveApprovalDir, MAX_SUMMARY_CHARS, type ApprovalStore } from "./utils/approvalStore.js";
-import { askMacDialog, dialogTimeoutSeconds, nativeDialogEnabled, type DialogExec } from "./utils/macDialog.js";
+import { askMacDialog, dialogTimeoutSeconds, nativeDialogEnabled, type DialogExec, type DialogExtras, type DialogControls, generateLinkPassword, showLinkResult } from "./utils/macDialog.js";
 import { assertApprovalDirUsable, assertUndoDirUsable } from "./utils/localguard.js";
 import { resolveUndoDir, undoEnabled } from "./utils/undoJournal.js";
 import { openUndoJournal, beginBatch, type JournalOpen } from "./services/undoRecord.js";
@@ -704,7 +704,7 @@ const TOOLS = [
   {
     name: "drive_share_set_url",
     description:
-      "Create or update a public share link: anyone with the link gets the given role, no Proton account needed. Calling again on the same path REPLACES the link's settings (same URL): omitting password/expiration removes them. So when the path already has a link with a password and/or expiration that this call omits, the call is refused before any change, naming what would be lost, unless resetSettings=true (also refused when the existing settings cannot be read). Expiration is at most ~90 days out. Returns {url?, role?, expirationTime?, warning?}; fields may be absent. The password is passed as a CLI argument and is visible in the process list and shell history of the machine running this server. For private sharing use drive_share_invite.",
+      "Create or update a public share link: anyone with the link gets the given role, no Proton account needed. With the macOS approval window the user may shorten the expiry or add a password there; the result then says so (expirationChosenByUser, generatedPassword). Calling again on the same path REPLACES the link's settings (same URL): omitting password/expiration removes them. So when the path already has a link with a password and/or expiration that this call omits, the call is refused before any change, naming what would be lost, unless resetSettings=true (also refused when the existing settings cannot be read). Expiration is at most ~90 days out. Returns {url?, role?, expirationTime?, warning?}; fields may be absent. The password is passed as a CLI argument and is visible in the process list and shell history of the machine running this server. For private sharing use drive_share_invite.",
     annotations: { destructiveHint: false, idempotentHint: false, openWorldHint: true },
     inputSchema: {
       type: "object",
@@ -1678,13 +1678,14 @@ export async function main(options: MainOptions = {}) {
   // Aborted once the client is gone: a dialog still on screen then closes and cannot approve anything.
   const clientGone = new AbortController();
   const nativeDialog = nativeDialogEnabled(process.env, options.dialog?.platform ?? process.platform)
-    ? async (text: string, signal?: AbortSignal, allowLabel?: string) => {
+    ? async (text: string, signal?: AbortSignal, allowLabel?: string, controls?: DialogControls) => {
         const elapsed = options.dialog?.elapsedMs ?? Date.now() - (callContext.getStore()?.startedAt ?? Date.now());
         const seconds = dialogTimeoutSeconds(process.env, elapsed);
         if (seconds === null) return "error" as const; // too late in the call to ask on screen: the terminal route
-        return askMacDialog(text, { seconds, signal: signal ? AbortSignal.any([signal, clientGone.signal]) : clientGone.signal, exec: options.dialog?.exec, allowLabel });
+        return askMacDialog(text, { seconds, signal: signal ? AbortSignal.any([signal, clientGone.signal]) : clientGone.signal, exec: options.dialog?.exec, allowLabel, controls });
       }
     : undefined;
+  const nativeResult = nativeDialog ? (url: string, password: string | undefined, hasPassword: boolean) => showLinkResult(url, password, hasPassword, options.dialog?.exec) : undefined;
   const gate = new ApprovalGate({
     mode: apMode,
     get elicit() { return canElicit() ? elicitHuman : undefined; },
@@ -1787,11 +1788,13 @@ export async function main(options: MainOptions = {}) {
     const applyNext = apMode === "model"
       ? "Get user approval, then confirmed=true."
       : "Call again with confirmed=true to apply; the server will ask the user for approval itself, showing this exact list.";
+    let approvedAdjust: DialogExtras | undefined;
     const requireApproval = async (op: Operation, need: boolean): Promise<ToolResult | undefined> => {
       if (!need) return undefined;
       const r = await gate.require(op, { legacyConfirmed, signal: callContext.getStore()?.signal });
       if (r.ok) {
-        note.approval = { channel: r.channel, op: r.opHash.slice(0, 16), ...(r.code ? { code: r.code } : {}) };
+        approvedAdjust = r.adjust;
+        note.approval = { channel: r.channel, op: r.opHash.slice(0, 16), ...(r.code ? { code: r.code } : {}), ...(r.adjust ? { adjusted: Object.keys(r.adjust).join("+") } : {}) };
         return undefined;
       }
       return refuse(r.code, r.message);
@@ -2507,8 +2510,12 @@ export async function main(options: MainOptions = {}) {
             display: { password: password !== undefined, ...current?.changes },
           }, true);
           if (denied) return denied;
-          const link = await drive.shareSetUrl(setUrlPath, role as "viewer" | "editor", password, expiration);
-          return ok(link);
+          // What the user tightened in the window (a shorter expiry, a password) is applied; it is never looser than the request.
+          const finalExpiration = approvedAdjust?.expiration ?? expiration;
+          const generated = approvedAdjust?.password && !password ? generateLinkPassword() : undefined;
+          const link = await drive.shareSetUrl(setUrlPath, role as "viewer" | "editor", password ?? generated, finalExpiration);
+          if (nativeResult && note.approval?.channel === "dialog" && link.url) nativeResult(link.url, generated, Boolean(password ?? generated));
+          return ok({ ...link, ...(approvedAdjust?.expiration ? { expirationChosenByUser: approvedAdjust.expiration } : {}), ...(generated ? { passwordChosenByUser: "A password was added by the user in the approval window.", generatedPassword: generated } : {}) });
         }
 
         case "drive_share_remove_url": {

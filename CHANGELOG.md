@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.14.1 — 2026-12-15
+
+### Added
+- Public links: the approval window has a "Link expires" list (a date at least a whole day before the one asked for, from 1 to 90 days ahead and starting at least 12 hours from now; when the request's expiry is not a plain `YYYY-MM-DD` date there are no offers) and an "Add a password" box (when the request had none). What you choose is applied by the server and never loosens the request: a longer expiry, no expiry or a different password cannot come out of the window. When you choose a password, the server makes one (16 characters) and returns it in the tool result (`generatedPassword`) so the assistant can tell you; it is not written to the audit log. The audit entry says `adjusted: expiration+password` as the case may be.
+- After a public link is created with an approval from the window, a second small window shows the link (and password) with "Copy link" and "Copy password" buttons. It does not hold up the call and closes by itself after two minutes.
+- Invitations show the person on top with their initial; long lists (9 or more lines) sit in a scrollable box of their own so the window never grows past the screen. Every item stays reachable by scrolling.
+- Dark mode: the window follows the system appearance.
+
+### Changed
+- Operations that must show every item (permanent deletes and similar) never put their list in a scroll box: the window grows instead.
+- The link and password for the result window go in on stdin, not on the command line.
+- If the rich window would be taller than the screen, the plain dialog is used instead.
+
 ## 1.14.0 — 2026-12-15
 
 ### Changed
