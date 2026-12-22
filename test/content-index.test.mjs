@@ -753,7 +753,7 @@ describe("server: guards and audit", () => {
   it("redactArgs replaces only the search query, even when it is long, and leaves other tools alone", () => {
     const declared = { query: {}, path: {}, limit: {} };
     assert.deepEqual(redactArgs("drive_search_content", { query: "x".repeat(150_000), limit: 3 }, declared), { query: "[redacted]", queryLength: 150_000, limit: 3 });
-    assert.deepEqual(redactArgs("drive_search", { query: "name" }, declared), { query: "name" });
+    assert.deepEqual(redactArgs("drive_find", { query: "name" }, declared), { query: "name" });
   });
 
   it("proton-drive-cli index clear also deletes the encrypted content index", async () => {

@@ -92,7 +92,7 @@ describe("scanLocal and syncPlan (real temp dir, injected walk)", () => {
     const svc = { list: async (...a) => { calls.push(a); return []; } };
     const fakeWalk = async () => walk([file("a.txt", 5, iso(T)), file("only.txt", 4, iso(T))], { root: "/my-files/p", complete: false, skipped: [{ path: "/my-files/p/x", reason: "maxCalls" }] });
     const r = await syncPlan(svc, { localPath: dir, drivePath: "/my-files/p", direction: "both", limit: 1 }, fakeWalk);
-    assert.deepEqual(r.counts, { onlyLocal: 1, onlyDrive: 1, changed: 0, identical: 1 });
+    assert.deepEqual(r.counts, { onlyLocal: 1, onlyDrive: 1, changed: 0, unverified: 0, identical: 1 });
     assert.equal(r.onlyLocal[0].path, "sub/b.txt");
     assert.equal(r.bytes.upload, 2);
     assert.equal(r.bytes.download, 4);

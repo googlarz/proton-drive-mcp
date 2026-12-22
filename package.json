@@ -1,6 +1,6 @@
 {
   "name": "proton-drive-mcp",
-  "version": "1.14.1",
+  "version": "1.14.2",
   "mcpName": "io.github.googlarz/proton-drive-mcp",
   "description": "MCP server and CLI that gives Claude full access to Proton Drive — upload, download, share, and manage your end-to-end encrypted files without leaving the conversation.",
   "type": "module",
@@ -64,6 +64,9 @@
   "files": [
     "dist/**/*",
     "README.md",
+    "SECURITY.md",
+    "THREAT_MODEL.md",
+    "docs/GUIDE.md",
     "LICENSE",
     "CHANGELOG.md",
     "glama.json",

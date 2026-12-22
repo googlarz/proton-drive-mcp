@@ -145,7 +145,8 @@ export function findDuplicateCandidates(nodes: WalkNode[], minSize: number): Dup
   for (const n of nodes) {
     if (n.type !== "file" || n.size === undefined || n.size < minSize) continue;
     const [map, key] = n.sha1 ? [bySha, n.sha1.toLowerCase()] : [bySize, `${n.size}|${n.mediaType ?? ""}`];
-    map.set(key, [...(map.get(key) ?? []), n]);
+    const group = map.get(key);
+    if (group) group.push(n); else map.set(key, [n]); // never copy the group: that is quadratic
   }
   const groups: DuplicateGroup[] = [];
   for (const m of bySha.values()) if (m.length > 1) groups.push({ kind: "claimed-sha1", members: m });

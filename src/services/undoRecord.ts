@@ -1,6 +1,7 @@
 import type { DriveService } from "./drive.js";
-import { splitRemotePath, unescapeName } from "./drive.js";
-import { currentAccountKey } from "./walk.js";
+import { joinRemote, splitRemotePath, unescapeName } from "./drive.js";
+import { currentAccountKey, lastKnownAccountKey } from "./walk.js";
+import { DriveNotAuthenticatedError } from "../utils/errors.js";
 import { pool } from "./analytics.js";
 import { createUndoJournal, resolveUndoDir, undoEnabled, type UndoItem, type UndoJournal, type UndoKind } from "../utils/undoJournal.js";
 import { assertUndoDirUsable } from "../utils/localguard.js";
@@ -35,7 +36,9 @@ export async function openUndoJournal(drive: DriveService, env: Record<string, s
   try {
     account = await currentAccountKey(drive);
   } catch (e) {
-    return { journal: null, off: false, reason: `the Proton account could not be identified (${e instanceof Error ? e.message : String(e)})` };
+    // A listing that failed for another reason than sign-in says nothing new about the account.
+    if (!(e instanceof DriveNotAuthenticatedError)) account = lastKnownAccountKey();
+    if (!account) return { journal: null, off: false, reason: `the Proton account could not be identified (${e instanceof Error ? e.message : String(e)})` };
   }
   if (!account) return { journal: null, off: false, reason: "the Proton account could not be identified" };
   try {
@@ -51,9 +54,10 @@ export interface Found { uid: string; parentUid?: string; name: string; size?: n
 
 /**
  * uid, parent uid, name and size of each path, read from a fresh listing of its parent folder (one listing per folder). Never from the walk
- * cache: an item replaced since the walk would be journalled under its old uid. Paths not found are left out.
+ * cache: an item replaced since the walk would be journalled under its old uid. Paths not found, or listed twice, are left out.
+ * `unavailable` collects the folders whose listing failed: "not found there" says nothing about those.
  */
-async function lookup(drive: DriveService, paths: string[]): Promise<Map<string, Found>> {
+async function lookup(drive: DriveService, paths: string[], unavailable?: Set<string>): Promise<Map<string, Found>> {
   const out = new Map<string, Found>();
   const byParent = new Map<string, string[]>();
   for (const p of paths) {
@@ -62,9 +66,16 @@ async function lookup(drive: DriveService, paths: string[]): Promise<Map<string,
   }
   await pool([...byParent], 4, async ([parent, wanted]) => {
     let entries;
-    try { entries = await drive.listEntries(parent, { includeUid: true }); } catch { return; }
+    try { entries = await drive.listEntries(parent, { includeUid: true }); } catch (e) {
+      if (!/\b(node|item) not found\b/i.test(e instanceof Error ? e.message : String(e))) unavailable?.add(parent);
+      return;
+    }
+    const seen = new Set<string>();
     for (const e of entries) {
-      if (!wanted.includes(e.file.path) || typeof e.item.uid !== "string") continue;
+      if (!wanted.includes(e.file.path) || e.file.nameUnavailable) continue;
+      if (seen.has(e.file.path)) { out.delete(e.file.path); continue; }
+      seen.add(e.file.path);
+      if (typeof e.item.uid !== "string") continue;
       out.set(e.file.path, { uid: e.item.uid, parentUid: typeof e.item.parentUid === "string" ? e.item.parentUid : undefined, name: e.file.name, size: e.file.size });
     }
   });
@@ -103,6 +114,12 @@ export interface Batch {
   settleAfterError(): Promise<string[] | undefined>;
   /** Uids of the items that were recorded. */
   readonly uids: string[];
+}
+
+/** Where a move that also renames can be left between its two CLI calls (moved first, or renamed first). */
+function intermediates(from: string, to: string): string[] {
+  const a = splitRemotePath(from), b = splitRemotePath(to);
+  return a.parent === b.parent || a.name === b.name ? [] : [joinRemote(b.parent, a.name), joinRemote(a.parent, b.name)];
 }
 
 const NONE: Batch = { report: () => ({}), complete: () => {}, settleAfterError: async () => undefined, uids: [] };
@@ -144,6 +161,7 @@ export async function beginBatch(drive: DriveService, jo: JournalOpen, spec: Bat
         uid: f.uid, from, name: f.name,
         ...(f.parentUid ? { parentUid: f.parentUid } : {}),
         ...(spec.to ? { to: spec.to(from) } : {}),
+        ...(spec.kind !== "trash" && spec.to && intermediates(from, spec.to(from)).length ? { via: intermediates(from, spec.to(from)) } : {}),
         ...(f.size !== undefined ? { size: f.size } : {}),
         restorable: !unrestorable,
         ...(unrestorable ? { reason: IN_TRASH_REASON } : {}),
@@ -174,8 +192,16 @@ export async function beginBatch(drive: DriveService, jo: JournalOpen, spec: Bat
             const now = new Set((await drive.listTrash()).map((t) => t.uid));
             kept = items.map((i) => i.uid).filter((u) => now.has(u));
           } else {
-            const at = await lookup(drive, items.map((i) => i.to as string));
-            kept = items.filter((i) => at.get(i.to as string)?.uid === i.uid).map((i) => i.uid);
+            const places = (i: UndoItem) => [i.to as string, ...(i.via ?? [])];
+            const unavailable = new Set<string>();
+            const at = await lookup(drive, items.flatMap(places), unavailable);
+            const changed = (i: UndoItem) => places(i).some((p) => at.get(p)?.uid === i.uid);
+            // An item not seen where a listing failed may be there: the batch stays pending as a whole.
+            if (items.some((i) => !changed(i) && places(i).some((p) => unavailable.has(splitRemotePath(p).parent)))) {
+              logger.warn(`undo journal: could not check batch ${id} after a failed call (a folder could not be listed); it stays pending and undo reconciles it by uid.`);
+              return undefined;
+            }
+            kept = items.filter(changed).map((i) => i.uid);
           }
           journal.complete(id, { status: "partial", succeededUids: kept });
           return kept;

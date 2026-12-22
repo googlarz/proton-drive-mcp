@@ -57,7 +57,7 @@ const GATED_CASES = [
   { tool: "drive_move", label: "out of /shared-with-me", args: () => ({ sourcePath: "/shared-with-me/t/a.txt", destinationPath: "/my-files/a.txt" }) },
   { tool: "drive_rename", label: "inside /shared-with-me (//)", args: () => ({ path: "//shared-with-me/t/a.txt", newName: "b.txt" }) },
   { tool: "drive_trash", label: "from /shared-with-me", args: () => ({ path: "/shared-with-me/t/a.txt" }) },
-  { tool: "drive_restore", label: "from /shared-with-me", args: () => ({ path: "/Shared-With-Me/t/a.txt" }) },
+  { tool: "drive_restore", args: () => ({ path: "/trash/a.txt" }), env: TRASH_A },
   { tool: "drive_bulk_trash", label: "from /shared-with-me", args: () => ({ paths: ["/shared-with-me/t/a.txt"] }), plan: true, setup: (sb) => ({ FAKE_TREE: writeTree(sb.dir, { "/shared-with-me/t": [{ name: "a.txt", type: "file" }] }) }), fakeMode: "tree" },
   { tool: "drive_bulk_move", label: "out of /shared-with-me", args: () => ({ sources: ["/shared-with-me/t/a.txt"], destinationFolder: "/my-files/d" }), plan: true, setup: (sb) => ({ FAKE_TREE: writeTree(sb.dir, { "/shared-with-me/t": [{ name: "a.txt", type: "file" }], "/my-files/d": [] }) }), fakeMode: "tree" },
 ];
@@ -183,7 +183,6 @@ describe("A8: every tool is classified, and every gated tool is exercised", () =
 // ---- the other tables: ungated mutating tools -------------------------------------------------------------------------
 const UNGATED_CASES = [
   { tool: "drive_trash", args: () => ({ path: "/my-files/a.txt" }) },
-  { tool: "drive_restore", args: () => ({ path: "/trash/a.txt" }) },
   { tool: "drive_mkdir", args: () => ({ path: "/my-files/new" }) },
   { tool: "drive_rename", args: () => ({ path: "/my-files/a.txt", newName: "b.txt" }) },
   { tool: "drive_move", args: () => ({ sourcePath: "/my-files/a.txt", destinationPath: "/my-files/d/a.txt" }) },
@@ -438,13 +437,12 @@ describe("/shared-with-me is recognised however the path is written", () => {
       for (const m of ctx.messages) assert.match(m.split("\n")[0], /\(affects other people/);
       assert.deepEqual(ctx.changes(), []);
     });
-    await withServer({ replies: () => DECLINE }, async (ctx) => {
+    await withServer({ replies: () => DECLINE, env: { FAKE_TRASH_NAMES: "a.txt" } }, async (ctx) => {
       await ctx.call("drive_trash", { path: "/my-files/a.txt" });
       await ctx.call("drive_move", { sourcePath: "/my-files/a.txt", destinationPath: "/my-files/b.txt" });
       await ctx.call("drive_rename", { path: "/my-files/a.txt", newName: "b.txt" });
-      await ctx.call("drive_restore", { path: "/trash/a.txt" });
       assert.equal(ctx.asked, 0);
-      assert.equal(ctx.changes().length, 4);
+      assert.equal(ctx.changes().length, 3);
     });
   });
 

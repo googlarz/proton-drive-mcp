@@ -60,7 +60,7 @@ describe("permanent delete: only items inside the trash", () => {
 
   it("a trash item can still be deleted by path and by uid", async () => {
     const calls = [];
-    const drive = new DriveService(async (args) => { calls.push(args); return args[1] === "list" ? [{ name: "a/b", uid: "u1", type: "file" }] : []; });
+    const drive = new DriveService(async (args) => { calls.push(args); return args[1] === "list" ? [{ name: "a/b", uid: "u1", type: "file" }] : [{ uid: "u1", ok: true }]; });
     await drive.delete(undefined, "u1");
     assert.deepEqual(calls.at(-1), ["filesystem", "delete", "/trash/a\\/b"]);
     await drive.delete("/trash/a\\/b");
@@ -77,7 +77,7 @@ describe("permanent delete: only items inside the trash", () => {
   const SIBLINGS = [{ name: "x/", uid: "slash", type: "folder" }, { name: "x\\", uid: "backslash", type: "folder" }];
   const service = (listing) => {
     const calls = [];
-    return { calls, drive: new DriveService(async (args) => { calls.push(args); return args[1] === "list" ? listing : []; }) };
+    return { calls, drive: new DriveService(async (args) => { calls.push(args); return args[1] === "list" ? listing : [{ uid: "u", ok: true }]; }) };
   };
 
   for (const root of ["trash", "photos-trash"]) {
@@ -428,16 +428,17 @@ describe("permanent delete: the trash listing must show exactly the item", () =>
       it(`/${root}, ${label}: nothing is deleted`, async () => {
         const calls = [];
         const drive = new DriveService(async (args) => { calls.push(args); return listing; });
-        await assert.rejects(drive.delete(`/${root}/a.txt`), new RegExp(`listing of /${root} does not show /${root}/a\\.txt.*Nothing was deleted`));
-        await assert.rejects(drive.delete(undefined, "u1"), /No item with uid u1/);
+        const refused = listing === null ? /no output when listing/ : new RegExp(`listing of /${root} does not show /${root}/a\\.txt.*Nothing was deleted`);
+        await assert.rejects(drive.delete(`/${root}/a.txt`), refused);
+        await assert.rejects(drive.delete(undefined, "u1"), listing === null ? /no output when listing/ : /No item with uid u1/);
         assert.deepEqual(calls.filter((c) => c[1] !== "list"), []);
       });
     }
-    it(`restore by path, ${label}: still sent to the CLI (it can be undone)`, async () => {
+    it(`restore by path, ${label}: nothing is restored, uniqueness cannot be checked`, async () => {
       const calls = [];
       const drive = new DriveService(async (args) => { calls.push(args); return args[1] === "list" ? listing : null; });
-      await drive.restore("/trash/a.txt");
-      assert.deepEqual(calls.at(-1), ["filesystem", "restore", "/trash/a.txt"]);
+      await assert.rejects(drive.restore("/trash/a.txt"), /no output when listing|does not show/);
+      assert.deepEqual(calls.filter((c) => c[1] !== "list"), []);
     });
   }
 

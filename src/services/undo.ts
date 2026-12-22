@@ -12,12 +12,13 @@ import type { UndoBatch, UndoItem, UndoJournal } from "../utils/undoJournal.js";
  * Safety rules, all enforced here and tested:
  * - An item is only ever acted on when it is found BY UID where the journal says it is (in /trash, or at the path the batch moved it to).
  * - `filesystem restore` addresses a trashed item by name only (PLAN 3.5), so an item is restored only when its name is unique in /trash.
+ * - `restore` puts an item back under its latest parent, so that parent must be the folder the journal means.
  * - Nothing is overwritten: the original folder must exist and must not already hold an item of that name.
  * - Success is never taken from the CLI's word: every item is re-checked by uid in its original folder afterwards.
  * - Every journal path is checked with the injected `isPathAllowed` (the server passes its PROTON_DRIVE_REMOTE_ROOTS check).
  */
 
-export type UndoDrive = Pick<DriveService, "list" | "listTrash" | "restoreMany" | "moveMany" | "move" | "rename">;
+export type UndoDrive = Pick<DriveService, "list" | "listEntries" | "restoreMany" | "moveMany" | "move" | "rename">;
 
 export type UndoErrorCode = "invalid_id" | "not_found" | "no_batch" | "already_undone" | "approval_changed" | "nothing_restorable";
 
@@ -73,6 +74,8 @@ export interface UndoApplyResult {
   /** Items that were already back at their original location (nothing to do). */
   alreadyInPlace: number;
   failed: Array<{ path: string; reason: string }>;
+  /** Items whose outcome could not be checked (the folder could not be listed). */
+  unknown: Array<{ path: string; reason: string }>;
   status: "undone" | "partial";
   /** false when the journal could not be updated (for example another process marked the batch undone meanwhile). */
   journalUpdated: boolean;
@@ -167,10 +170,11 @@ async function compute(drive: UndoDrive, journal: UndoJournal, id: string | unde
     if (to !== undefined) folders.add(splitRemotePath(to).parent);
     else if (batch.kind !== "trash") continue;
     folders.add(parent);
+    for (const v of (to !== undefined ? it.via : undefined) ?? []) if (allowed(v)) folders.add(splitRemotePath(v).parent);
     if (it.parentUid !== undefined && !ROOT_PATHS.has(parent)) folders.add(splitRemotePath(parent).parent);
   }
   const [trash] = await Promise.all([
-    batch.kind === "trash" ? drive.listTrash() : [],
+    batch.kind === "trash" ? drive.listEntries("/trash", { includeUid: true }) : [],
     pool([...folders], LIST_CONCURRENCY, async (f) => { await listing(f).catch(() => {}); }),
   ]);
   const seen = new Set<string>();
@@ -180,6 +184,13 @@ async function compute(drive: UndoDrive, journal: UndoJournal, id: string | unde
 
   for (const it of batch.items) {
     items.push(await planItem(it));
+  }
+
+  /** uid of the folder now at `folder`; undefined when it cannot be established. */
+  async function folderUid(folder: string): Promise<string | undefined> {
+    if (!ROOT_PATHS.has(folder)) return (await listing(splitRemotePath(folder).parent))?.find((e) => e.path === folder && e.type === "folder")?.uid;
+    const child = (await drive.listEntries(folder)).find((e) => typeof e.item.parentUid === "string");
+    return child?.item.parentUid as string | undefined;
   }
 
   async function planItem(it: UndoItem): Promise<Planned> {
@@ -198,7 +209,8 @@ async function compute(drive: UndoDrive, journal: UndoJournal, id: string | unde
     const slot = `${fromParent}\0${fromName}`;
 
     if (batch.kind === "trash") {
-      const t = trash.find((x) => x.uid === it.uid);
+      const found = trash.find((x) => x.file.uid === it.uid);
+      const t = found?.file;
       if (!t) {
         const here = (await listing(fromParent))?.find((e) => e.uid === it.uid && e.path === it.from);
         if (here) {
@@ -207,22 +219,31 @@ async function compute(drive: UndoDrive, journal: UndoJournal, id: string | unde
         return refuse("not in trash any more (restored elsewhere, deleted, or the trash was emptied)");
       }
       if (t.name !== fromName) return refuse("the name in trash does not match the journal");
-      if (trash.filter((x) => x.name === t.name).length > 1) {
+      if (trash.filter((x) => x.file.name === t.name).length > 1) {
         return refuse("another item with the same name is in trash; the CLI can only restore by name, so this one is left alone");
       }
       const siblings = await listing(fromParent);
       if (!siblings) return refuse(`the original folder ${fromParent} no longer exists`);
       if (!(await sameFolder(fromParent, it.parentUid))) return refuse(SAME_FOLDER_REASON);
+      const target = it.parentUid ?? (await folderUid(fromParent));
+      if (!target || found!.item.parentUid !== target) {
+        return refuse(`the trash does not show it as removed from ${fromParent} (it may have been trashed again from another folder), so restoring could put it elsewhere`);
+      }
       if (siblings.some((e) => e.name === fromName) || claimed.has(slot)) return refuse(`an item named "${fromName}" already exists in ${fromParent}`);
       claimed.add(slot);
       return { ...base, op: "restore", trashPath: t.path, restorable: true };
     }
 
     // move / rename: the item must still be where the batch put it.
-    const to = base.to;
+    let to = base.to;
     if (to === undefined) return refuse("the journal has no destination path for this item");
+    const isAt = async (p: string) => !!(await listing(splitRemotePath(p).parent))?.some((e) => e.uid === it.uid && e.path === p);
+    let atTo = await isAt(to);
+    // A move that stopped between its two steps left the item at an intermediate path.
+    for (const v of atTo ? [] : it.via ?? []) {
+      if (!badPath(v) && isPathAllowed(v) && (await isAt(v))) { to = v; atTo = true; break; }
+    }
     const toParent = splitRemotePath(to).parent;
-    const atTo = (await listing(toParent))?.find((e) => e.uid === it.uid && e.path === to);
     if (!atTo) {
       const here = (await listing(fromParent))?.find((e) => e.uid === it.uid && e.path === it.from);
       if (here) {
@@ -236,7 +257,7 @@ async function compute(drive: UndoDrive, journal: UndoJournal, id: string | unde
     if (siblings.some((e) => e.name === fromName) || claimed.has(slot)) return refuse(`an item named "${fromName}" already exists in ${fromParent}`);
     claimed.add(slot);
     const op: Op = toParent === fromParent ? "rename" : nameOf(to) === fromName ? "move" : "moveRename";
-    return { ...base, op, restorable: true };
+    return { ...base, to, op, restorable: true };
   }
 
   const fingerprint = sha(canonical({
@@ -356,19 +377,26 @@ export async function applyUndo(
   // Verify by uid in the original folder; the CLI's own report is not trusted.
   const parents = [...new Set(todo.map((i) => splitRemotePath(i.from).parent))];
   const fresh = new Map<string, DriveFile[] | null>();
+  const unchecked = new Map<string, string>();
   await pool(parents, LIST_CONCURRENCY, async (p) => {
     try {
       fresh.set(p, await drive.list(p, { includeUid: true }));
     } catch (e) {
-      if (!isNotFound(e)) throw e;
-      fresh.set(p, null);
+      // Never throw here: the changes are already made and must be reported.
+      if (isNotFound(e)) fresh.set(p, null);
+      else unchecked.set(p, errText(e));
     }
   });
   let undone = 0;
   const failed: Array<{ path: string; reason: string }> = [];
+  const unknown: Array<{ path: string; reason: string }> = [];
   for (const it of todo) {
-    const back = fresh.get(splitRemotePath(it.from).parent)?.some((e) => e.uid === it.uid && e.path === it.from);
-    if (back) {
+    const parent = splitRemotePath(it.from).parent;
+    const back = fresh.get(parent)?.some((e) => e.uid === it.uid && e.path === it.from);
+    const why = unchecked.get(parent);
+    if (why !== undefined) {
+      unknown.push({ path: it.from, reason: [cliErr.get(it.uid), `outcome not verified: ${why}`].filter(Boolean).join("; ") });
+    } else if (back) {
       undone++;
     } else {
       failed.push({ path: it.from, reason: cliErr.get(it.uid) ? `${cliErr.get(it.uid)} (not verified back at its original location)` : "not verified back at its original location after the call" });
@@ -376,10 +404,10 @@ export async function applyUndo(
   }
   for (const it of c.items) if (!it.restorable && !it.inPlace) failed.push({ path: it.from, reason: it.reason ?? "not restorable" });
 
-  const status = failed.length === 0 ? "undone" : "partial";
+  const status = failed.length === 0 && unknown.length === 0 ? "undone" : "partial";
   let journalUpdated = false;
   try {
     journalUpdated = journal.markUndone(c.batch.id, status);
   } catch { /* the work is done; the journal write is best effort */ }
-  return { id: c.batch.id, undone, alreadyInPlace: inPlace.length, failed, status, journalUpdated };
+  return { id: c.batch.id, undone, alreadyInPlace: inPlace.length, failed, unknown, status, journalUpdated };
 }

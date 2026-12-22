@@ -20,7 +20,7 @@ function makeRunner() {
   const calls = [];
   const runner = async (args) => {
     calls.push([...args]);
-    return args[1] === "list" ? TRASH : [];
+    return args[1] === "list" ? TRASH : [{ uid: U3, ok: true }];
   };
   return { runner, calls };
 }

@@ -49,7 +49,7 @@ function nextStep(checks: Check[]): string {
   const first = failed.find((c) => c.id === "cli") ?? failed[0]!;
   const again = "then re-run `npx -y proton-drive-mcp init`";
   if (first.id === "cli") return `Install the official Proton Drive CLI from ${DOWNLOAD_URL} (or set PROTON_DRIVE_BIN to its absolute path), run \`proton-drive auth login\`, ${again}.`;
-  if (first.id === "auth") return `Run \`proton-drive auth login\`, ${again}.`;
+  if (first.id === "auth" && first.message === "Not authenticated") return `Run \`proton-drive auth login\`, ${again}.`;
   return `${first.hint ?? first.message} (${first.id}), ${again}.`;
 }
 

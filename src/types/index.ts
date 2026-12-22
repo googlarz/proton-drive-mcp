@@ -10,6 +10,8 @@ export interface DriveFile {
   storageSize?: number;
   modifiedAt?: string;
   mimeType?: string;
+  // The CLI could not verify the name: `name` and `path` are placeholders and must not be used for a change.
+  nameUnavailable?: boolean;
   // Original local modification time (activeRevision.claimedModificationTime).
   mtime?: string;
   // When the active revision was uploaded to Drive.
@@ -83,7 +85,8 @@ export interface DriveInvitation {
 export interface Album {
   uid?: string;
   name: string;
-  photoCount: number;
+  /** Absent when the CLI did not report it. */
+  photoCount?: number;
   isShared: boolean;
   creationTime?: string;
 }
@@ -104,6 +107,12 @@ export interface PublicLink {
   role?: ShareRole;
   expirationTime?: string;
   warning?: string;
+}
+
+/** A transfer whose CLI output shape was not recognised: no counts are known. */
+export interface UnverifiedTransfer {
+  outcomeUnverified: true;
+  note: string;
 }
 
 export interface TransferSummary {

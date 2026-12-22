@@ -48,6 +48,8 @@ export interface UndoItem {
   from: string;
   /** Path after the change (move / rename; for trash the trash location if known). */
   to?: string;
+  /** Paths the item can be left at if a two-step move stops half way. */
+  via?: string[];
   name: string;
   size?: number;
   /** false when the item cannot be put back reliably (for example its name is already in trash, see 3.5). */
@@ -123,6 +125,8 @@ export interface UndoJournal {
 const ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const ID_RE = /^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{4}-[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{4}$/;
 const FILE_RE = /^([ABCDEFGHJKMNPQRSTUVWXYZ2-9]{4}-[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{4})\.json$/;
+/** The staging names rewrite() and begin() create: the only files housekeeping may remove from tmp/. */
+const STAGE_RE = /^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{4}-[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{4}\.stage-[0-9a-f]{12}$/;
 const MAX_FILE_BYTES = 5_000_000;
 const MAX_ITEMS = 5000;
 const TMP_KEEP_MS = 3_600_000;
@@ -203,7 +207,9 @@ function parseItem(o: unknown): UndoItem | null {
   if (r.to !== undefined && !str(r.to)) return null;
   if (r.reason !== undefined && !str(r.reason)) return null;
   if (r.size !== undefined && (typeof r.size !== "number" || !Number.isFinite(r.size))) return null;
+  if (r.via !== undefined && !(Array.isArray(r.via) && r.via.every(str))) return null;
   const it: UndoItem = { uid: r.uid, from: r.from, name: r.name, restorable: r.restorable };
+  if (r.via !== undefined) it.via = r.via as string[];
   if (r.parentUid !== undefined) it.parentUid = r.parentUid as string;
   if (r.to !== undefined) it.to = r.to as string;
   if (r.size !== undefined) it.size = r.size as number;
@@ -345,6 +351,7 @@ export function createUndoJournal(opts: UndoJournalOptions): UndoJournal {
     }
     try {
       for (const n of readdirSync(tmpDir)) {
+        if (!STAGE_RE.test(n)) continue;
         const p = join(tmpDir, n);
         try { if (lstatSync(p).mtimeMs + TMP_KEEP_MS <= t) unlinkQuiet(p); } catch { /* gone */ }
       }

@@ -78,7 +78,8 @@ describe("item 2: one dialog at a time", () => {
   });
 
   it("busy refusals do not use up the decline budget, and a later call is asked normally", async () => {
-    await withServer({ replies: async () => { await sleep(300); return DECLINE; } }, async (ctx) => {
+    // Long enough for all eight trash listings to finish while the first question is open, also on a loaded machine.
+    await withServer({ replies: async () => { await sleep(1500); return DECLINE; } }, async (ctx) => {
       await Promise.all(Array.from({ length: 8 }, (_, i) => ctx.call("drive_delete", { path: `/trash/f${i}.txt` })));
       assert.equal(ctx.asked, 1);
       const later = await ctx.call("drive_delete", { path: "/trash/later.txt" });
@@ -211,12 +212,12 @@ describe("item 5: operations addressed by uid show a name the human can recognis
       await ctx.call("drive_delete", { path: "/trash/secret.txt" });
       assert.doesNotMatch(ctx.messages[1], /^item:/m);
     });
-    // An unreadable trash: a permanent delete is not asked about at all; a restore says it could not name the item.
+    // An unreadable trash: neither a permanent delete nor a restore is asked about.
     await withServer({ fakeMode: "fail-stderr", approval: "strict", replies: [DECLINE] }, async (ctx) => {
       assert.equal((await ctx.call("drive_delete", { uid: "u-1" })).isError, true);
       assert.equal(ctx.asked, 0);
-      await ctx.call("drive_restore", { uid: "u-1" });
-      assert.match(ctx.messages[0], /^item: \(name not resolved\)$/m);
+      assert.equal((await ctx.call("drive_restore", { uid: "u-1" })).isError, true);
+      assert.equal(ctx.asked, 0);
     });
   });
 

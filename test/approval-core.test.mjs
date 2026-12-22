@@ -123,7 +123,7 @@ describe("renderOperation", () => {
     const x = renderOperation({ tool: "drive_share_invite", effect: "irreversible", fields: { message: null, role: "editor", email: "e@x.org", path: "/p" } });
     assert.equal(x, [
       "drive_share_invite: invite a person to a file or folder (PERMANENT, cannot be undone)",
-      "path: /p", "email: e@x.org", "role: editor", "message: none",
+      "email: e@x.org", "role: editor", "path: /p", "message: none",
     ].join("\n"));
   });
 
@@ -144,9 +144,9 @@ describe("renderOperation", () => {
       assert.equal(lines.length, 5, `${JSON.stringify(n)} -> ${JSON.stringify(text)}`);
       assert.doesNotMatch(text, FORBIDDEN);
       assert.doesNotMatch(text, new RegExp(`[${ch(0x2028)}${ch(0x2029)}]`));
-      assert.deepEqual(lines.map((l) => l.split(":")[0]).slice(1), ["path", "email", "role", "message"]);
-      assert.equal(lines[2], "email: someone@example.org");
-      assert.equal(lines[3], "role: editor");
+      assert.deepEqual(lines.map((l) => l.split(":")[0]).slice(1), ["email", "role", "path", "message"]);
+      assert.equal(lines[1], "email: someone@example.org");
+      assert.equal(lines[2], "role: editor");
     }
   });
 
@@ -355,7 +355,6 @@ describe("requiresApproval", () => {
     }
     for (const [t, args, ctx] of [
       ["drive_trash", { path: MINE }, { sourcePaths: [MINE] }],
-      ["drive_restore", { path: "/trash/x" }, { sourcePaths: ["/trash/x"] }],
       ["drive_rename", { path: MINE, newName: "n" }, { sourcePaths: [MINE], resultingPaths: ["/my-files/n"] }],
       ["drive_move", { sourcePath: MINE, destinationPath: "/my-files/y" }, { sourcePaths: [MINE], resultingPaths: ["/my-files/y"] }],
     ]) assert.equal(requiresApproval(t, args, "human", ctx), false, `${t} inside /my-files`);
@@ -363,7 +362,7 @@ describe("requiresApproval", () => {
 
   it("not gated in human mode: reversible work inside the user's own Drive", () => {
     for (const [t, a] of [
-      ["drive_trash", { path: MINE }], ["drive_restore", { path: MINE }], ["photos_create_album", { name: "a" }], ["photos_update_album", {}],
+      ["drive_trash", { path: MINE }], ["photos_create_album", { name: "a" }], ["photos_update_album", {}],
       ["photos_add_to_album", {}], ["photos_upload", {}], ["drive_list", {}], ["drive_read_file", {}],
     ]) assert.equal(requiresApproval(t, { ...a, confirmed: true }, "human", {}), false, t);
   });

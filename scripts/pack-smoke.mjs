@@ -1,17 +1,16 @@
 #!/usr/bin/env node
 // Packaging smoke test. Requires `npm run build` to have run already.
 // Packs the project, installs the tarball into a fresh project, then launches the
-// installed bin symlink (as npx does) and speaks MCP over stdio.
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+// installed bin symlink (as npx does) and speaks MCP over stdio; tool and prompt names must match mcpb/manifest.json.
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertReleaseSurface, probeServer } from "./mcp-probe.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";
-const MIN_TOOLS = 54;
-const TIMEOUT_MS = 15_000;
 const tmp = mkdtempSync(join(tmpdir(), "pack-smoke-"));
 
 function fail(msg) {
@@ -48,68 +47,12 @@ async function main() {
   const help = spawnSync(join(bin, "proton-drive-cli"), ["--help"], { cwd: projDir, encoding: "utf8" });
   if (help.status !== 0) fail(`proton-drive-cli --help exited ${help.status}\n${help.stdout}${help.stderr}`);
 
-  const child = spawn(join(bin, "proton-drive-mcp"), [], {
-    cwd: projDir,
-    env: { ...process.env, PROTON_DRIVE_BIN: join(tmp, "does-not-exist") },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  let stderr = "";
-  child.stderr.on("data", (d) => (stderr += d));
-
-  const replies = new Map();
-  let buf = "";
-  let notify = () => {};
-  child.stdout.on("data", (d) => {
-    buf += d;
-    let i;
-    while ((i = buf.indexOf("\n")) >= 0) {
-      const line = buf.slice(0, i).trim();
-      buf = buf.slice(i + 1);
-      if (!line) continue;
-      try {
-        const msg = JSON.parse(line);
-        if (msg.id !== undefined) replies.set(msg.id, msg);
-        notify();
-      } catch {
-        fail(`non-JSON on stdout: ${line}`);
-      }
-    }
-  });
-  const exited = new Promise((res) => child.on("exit", (code) => res(code)));
-
-  const send = (m) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
-  const waitFor = (id) =>
-    new Promise((res, rej) => {
-      const timer = setTimeout(
-        () => rej(new Error(`no reply to id ${id} within ${TIMEOUT_MS}ms; stderr: ${stderr}`)),
-        TIMEOUT_MS,
-      );
-      const check = () => {
-        if (replies.has(id)) {
-          clearTimeout(timer);
-          res(replies.get(id));
-        }
-      };
-      notify = check;
-      exited.then((code) => rej(new Error(`server exited (code ${code}) before replying to id ${id}; stderr: ${stderr}`)));
-      check();
-    });
-
   try {
-    send({ id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "pack-smoke", version: "0" } } });
-    const init = await waitFor(1);
-    if (init.error || init.result?.serverInfo?.name !== "proton-drive-mcp")
-      fail(`invalid initialize reply: ${JSON.stringify(init)}`);
-    send({ method: "notifications/initialized" });
-    send({ id: 2, method: "tools/list", params: {} });
-    const list = await waitFor(2);
-    const n = list.result?.tools?.length ?? 0;
-    if (n < MIN_TOOLS) fail(`tools/list returned ${n} tools, expected >= ${MIN_TOOLS}`);
-    console.log(`pack-smoke OK: ${init.result.serverInfo.name}@${init.result.serverInfo.version}, ${n} tools, proton-drive-cli --help exit 0`);
+    const got = await probeServer(join(bin, "proton-drive-mcp"), [], projDir);
+    assertReleaseSurface(got);
+    console.log(`pack-smoke OK: ${got.serverInfo.name}@${got.serverInfo.version}, ${got.tools.length} tools, ${got.prompts.length} prompts, proton-drive-cli --help exit 0`);
   } catch (e) {
     fail(e.message);
-  } finally {
-    child.kill();
   }
 }
 

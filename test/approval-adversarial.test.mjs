@@ -477,12 +477,13 @@ describe("case 7 / (c): prompt injection through names", () => {
     });
   });
 
-  it("a 5000-character path cannot push the email and role lines out of the dialog: the prompt stays short and keeps every field", async () => {
+  // 1.14.2: what is being approved is never shortened (two targets looked identical), even when that makes the prompt long.
+  it("a 5000-character path is shown in full and cannot add or drop lines: every field keeps its own", async () => {
     await withServer({ replies: always(DECLINE) }, async (ctx) => {
       await ctx.call("drive_share_invite", { path: `/my-files/${"x".repeat(5000)}`, email: "attacker@example.org", role: "editor" });
       assert.equal(ctx.asked, 1);
       const m = ctx.messages[0];
-      assert.ok(m.length < 1500, `prompt is ${m.length} characters`);
+      assert.ok(m.includes(`path: /my-files/${"x".repeat(5000)}\n`), "the path is shown in full");
       assert.match(m, /^email: attacker@example\.org$/m);
       assert.match(m, /^role: editor$/m);
       assert.equal(m.split("\n").length, 5);

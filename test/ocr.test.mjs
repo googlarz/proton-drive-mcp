@@ -14,6 +14,7 @@ import { driveReadMany } from "../dist/services/readMany.js";
 import { driveContentIndex, driveSearchContent } from "../dist/services/contentIndex.js";
 import { ocrCheck } from "../dist/utils/doctor.js";
 import { sweepStaleTempDirs } from "../dist/utils/tempSweep.js";
+import { registerTempDir } from "../dist/utils/tempDirs.js";
 import { callContext } from "../dist/utils/subprocess.js";
 import { makePdf, skipUnlessOptional, usePrivateTmp } from "./helpers/optional-deps.mjs";
 
@@ -446,7 +447,8 @@ describe("tesseract path (shims): argv, limits, cleanup", () => {
 
   it("the stale-temp sweep also covers pdmcp-ocr-* dirs", async () => {
     const base = mkTmp("pdocr-sweep-");
-    mkdirSync(join(base, "pdmcp-ocr-old"));
+    mkdirSync(join(base, "pdmcp-ocr-old001"));
+    registerTempDir(join(base, "pdmcp-ocr-old001"));
     mkdirSync(join(base, "pdmcp-other"));
     await sweepStaleTempDirs(base, -1);
     assert.deepEqual(readdirSync(base), ["pdmcp-other"]);

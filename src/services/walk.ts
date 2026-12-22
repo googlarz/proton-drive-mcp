@@ -129,8 +129,11 @@ const defaultBudgetMs = () => {
 };
 const RETRY_PAUSE_MS = 300;
 const NO_UID_REASON = "listed without a uid (cannot be identified)";
+const NO_NAME_REASON = "name could not be verified (cannot be addressed by path)";
 const SOFT_BUDGET_SHARE = 0.7;
 const CACHE_ENTRIES = 16;
+/** Session-wide bound on retained listings, whatever each walk's size (the newest walk is always kept). */
+const CACHE_NODES = 200_000;
 
 /** Nodes are shared with the cache: treat them as read-only. */
 interface CacheEntry {
@@ -265,20 +268,21 @@ function makeLister(svc: DriveService, signal: AbortSignal | undefined, live: { 
     } catch (err) {
       if (err instanceof DriveNotAuthenticatedError || signal?.aborted || live.callsMade >= maxCalls) throw err;
       await new Promise((r) => setTimeout(r, RETRY_PAUSE_MS));
-      if (signal?.aborted) throw err;
+      // Checked again: other folders' retries may have used the budget during the pause. listOnce counts its call before any await.
+      if (signal?.aborted || live.callsMade >= maxCalls) throw err;
       return listOnce(path);
     }
   };
 }
 
-function toNode({ item, file }: ListEntries[number]): WalkNode {
+export function toNode({ item, file }: ListEntries[number]): WalkNode {
   const rev = (item.activeRevision ?? {}) as Record<string, unknown>;
   const digests = (rev.claimedDigests ?? {}) as Record<string, unknown>;
   const str = (v: unknown) => (typeof v === "string" ? v : undefined);
   return {
     path: file.path, uid: item.uid as string, parentUid: str(item.parentUid), type: file.type,
     mediaType: file.mimeType, size: file.size, storageSize: file.storageSize,
-    mtime: str(rev.claimedModificationTime), uploadedAt: file.modifiedAt, sha1: str(digests.sha1),
+    mtime: str(rev.claimedModificationTime), uploadedAt: file.uploadedAt ?? file.modifiedAt, sha1: str(digests.sha1),
     isShared: typeof item.isShared === "boolean" ? item.isShared : undefined,
     isSharedByUrl: typeof item.isSharedByUrl === "boolean" ? item.isSharedByUrl : undefined,
     ...(str(rev.uid) || str(rev.creationTime) ? { revisionId: `${str(rev.uid) ?? ""}|${str(rev.creationTime) ?? ""}` } : {}),
@@ -313,6 +317,8 @@ async function runWalk(svc: DriveService, p: WalkParams, signal: AbortSignal | u
           skipped.push({ path: file.path, reason: NO_UID_REASON });
           continue;
         }
+        // Its path is made up: not a node, and never listed into (it could be another folder with that literal name).
+        if (file.nameUnavailable) { skipped.push({ path: file.path, reason: NO_NAME_REASON }); continue; }
         const node = toNode(entry);
         nodes.push(node);
         if (file.type === "folder" && !exclude.has(file.name) && (maxDepth === undefined || job.depth + 1 < maxDepth)) {
@@ -352,7 +358,13 @@ async function runWalk(svc: DriveService, p: WalkParams, signal: AbortSignal | u
 function remember(p: WalkParams, w: RawWalk, createdAt = Date.now()): void {
   cache.delete(p.key);
   cache.set(p.key, { root: p.root, key: p.key, excludeKey: p.excludeKey, maxDepth: p.maxDepth, createdAt, nodes: w.nodes, skipped: w.skipped, complete: w.complete, ...(w.inc && w.inc.reused > 0 ? { seeded: true } : {}) });
-  while (cache.size > CACHE_ENTRIES) cache.delete(cache.keys().next().value as string);
+  let held = 0;
+  for (const e of cache.values()) held += e.nodes.length;
+  while (cache.size > 1 && (cache.size > CACHE_ENTRIES || held > CACHE_NODES)) {
+    const oldest = cache.keys().next().value as string;
+    held -= cache.get(oldest)!.nodes.length;
+    cache.delete(oldest);
+  }
 }
 
 // ---- incremental walk: merge fresh listings into a saved tree ---------------------
@@ -545,9 +557,10 @@ async function runIncremental(svc: DriveService, p: WalkParams, signal: AbortSig
         listWithRetry(job.path)
           .then((entries) => {
             if (job.path !== root && t.folders.get(job.path) !== job.uid) return; // dropped or replaced while this listing was under way
-            const children = entries.filter(({ item }) => typeof item.uid === "string").map(toNode);
+            const children = entries.filter(({ item, file }) => typeof item.uid === "string" && !file.nameUnavailable).map(toNode);
             // Remembered with the folder's listing (and saved with it), so a later pass that reuses this listing still reports them.
-            const ghosts = entries.filter(({ item }) => typeof item.uid !== "string" && !(item.name === undefined && typeof item.path === "string")).map(({ file }) => file.path);
+            // Entries with an unverified name are saved and reported the same way.
+            const ghosts = entries.filter(({ item, file }) => (typeof item.uid !== "string" || file.nameUnavailable) && !(item.name === undefined && typeof item.path === "string")).map(({ file }) => file.path);
             if (ghosts.length) t.noUid.set(job.path, ghosts); else t.noUid.delete(job.path);
             for (const f of applyListing(t, job.path, children, Date.now(), seq, startedSeq)) if (listable(f.path)) discovered.push({ path: f.path, uid: f.uid });
             refreshed++;
@@ -564,7 +577,7 @@ async function runIncremental(svc: DriveService, p: WalkParams, signal: AbortSig
   });
 
   const skipped: { path: string; reason: string }[] = [];
-  for (const [folder, ghosts] of t.noUid) if (folder === root || t.folders.has(folder)) for (const path of ghosts) skipped.push({ path, reason: NO_UID_REASON });
+  for (const [folder, ghosts] of t.noUid) if (folder === root || t.folders.has(folder)) for (const path of ghosts) skipped.push({ path, reason: path.endsWith("/[unnamed]") ? NO_NAME_REASON : NO_UID_REASON });
   let oldest: number | undefined;
   for (const path of [root, ...t.folders.keys()]) {
     if (!listable(path)) continue;
@@ -612,6 +625,8 @@ const cooldownMs = () => {
   return Number.isFinite(v) && v >= 0 ? v : 300_000;
 };
 let knownAccountKey: string | undefined;
+/** Bumped whenever account-bound state is dropped, so work that started before cannot put it back. */
+let accountEpoch = 0;
 let persistChain: Promise<void> = Promise.resolve();
 let invalidationSeq = 0;
 /** Background refreshes of stale index data, and (key prefixed FG) foreground walks that callers share and that may outlive a budgeted call. */
@@ -631,9 +646,47 @@ function fingerprint(items: { parentUid?: unknown }[]): string | undefined {
   return ids.size === 1 && typeof only === "string" ? only : undefined;
 }
 
-/** Identifies the signed-in account's Drive (see fingerprint). Undefined when it cannot be determined. */
+async function rootUid(svc: DriveService): Promise<string | undefined> {
+  const uid = ((await svc.info(ACCOUNT_ROOT)) as { uid?: unknown } | null)?.uid;
+  return typeof uid === "string" && uid ? uid : undefined;
+}
+
+/** Forgets everything held for the signed-in account: on logout, and when another account is seen. */
+export function resetAccountState(): void {
+  accountEpoch++;
+  invalidationSeq++;
+  const why = new Error("walk aborted: the Proton session ended or changed");
+  for (const r of refreshes.values()) { r.superseded = true; r.controller.abort(why); }
+  refreshes.clear();
+  diskVerified?.ctl.abort(why);
+  diskVerified = undefined;
+  disk = undefined;
+  knownAccountKey = undefined;
+  refreshFailedAt.clear();
+  cache.clear();
+}
+
+/** The account key last seen in this session, for when the drive cannot be asked right now. */
+export const lastKnownAccountKey = (): string | undefined => knownAccountKey;
+
+/**
+ * Identifies the signed-in account's Drive (see fingerprint). Undefined when it cannot be determined. The drive is asked every
+ * time: another process can sign the CLI out or into another account. An empty /my-files has no child to tell its uid, so the
+ * root itself is asked (the same uid the children would carry as parentUid). If it gives none, the one already seen stays.
+ */
 export async function currentAccountKey(svc: DriveService): Promise<string | undefined> {
-  knownAccountKey ??= fingerprint((await svc.listEntries(ACCOUNT_ROOT)).map((e) => e.item));
+  const epoch = accountEpoch;
+  let seen: string | undefined;
+  try {
+    const items = (await svc.listEntries(ACCOUNT_ROOT)).map((e) => e.item);
+    seen = items.length ? fingerprint(items) : await rootUid(svc);
+  } catch (err) {
+    if (err instanceof DriveNotAuthenticatedError) resetAccountState();
+    throw err;
+  }
+  if (epoch !== accountEpoch) return knownAccountKey; // reset while listing: this answer may belong to the earlier session
+  if (seen && knownAccountKey && seen !== knownAccountKey) resetAccountState();
+  if (seen) knownAccountKey = seen;
   return knownAccountKey;
 }
 
@@ -672,10 +725,12 @@ async function verifyDisk(svc: DriveService, signal: AbortSignal | undefined): P
   if (diskVerified && Date.now() - diskVerified.at > VERIFY_TTL_MS) diskVerified = undefined;
   if (!diskVerified) {
     const ctl = new AbortController();
+    const epoch = accountEpoch;
     const promise = callContext.run({ signal: ctl.signal }, async (): Promise<Verdict> => {
       try {
         const current = fingerprint((await svc.listEntries(ACCOUNT_ROOT)).map((e) => e.item));
-        if (!current) return "unknown";
+        if (!current || epoch !== accountEpoch) return "unknown";
+        if (knownAccountKey && knownAccountKey !== current) cache.clear(); // walks of the earlier account
         knownAccountKey = current;
         if (disk && disk.accountKey === current) return "match";
         discardDisk();
@@ -740,7 +795,9 @@ const incPossible = (p: WalkParams) => indexEnabled() && indexMaxAgeMs() > 0 && 
 async function incSeed(svc: DriveService, p: WalkParams, signal: AbortSignal | undefined, check: AccountCheck, resumable: boolean): Promise<IndexEntry | undefined> {
   const find = () => loadDisk()?.entries.find((e) => sameScope(e, p));
   if (!find()) return undefined;
+  const epoch = accountEpoch;
   const verdict = check.failed ? "unknown" : await verifyDisk(svc, signal);
+  if (epoch !== accountEpoch) return undefined;
   if (verdict === "match") return find();
   // Only a real mismatch (the file was discarded) starts from scratch. When the check just could not be made (rate limit, network) a
   // resumable call must not run on an empty seed: saving it would replace the saved progress.
@@ -763,8 +820,12 @@ function persist(svc: DriveService, p: WalkParams, w: RawWalk, startSeq: number)
     lastPersistOk = false;
     try {
       if (shuttingDown || invalidationSeq !== startSeq) return; // a write happened mid-walk: do not save a possibly outdated tree
-      let acct = knownAccountKey ?? (p.root === ACCOUNT_ROOT ? fingerprint(w.nodes.filter((n) => depthOf(n.path) === 2)) : undefined);
-      if (!acct) acct = fingerprint((await svc.listEntries(ACCOUNT_ROOT)).map((e) => e.item));
+      // Saved under the account the drive shows now: a walk listed entirely just now carries the proof (/my-files) or asks for it.
+      // Only a tree that reuses saved listings keeps the key those were verified against (see verifyDisk).
+      const merged = w.inc !== undefined && (w.inc.reused > 0 || !w.complete);
+      const walked = p.root === ACCOUNT_ROOT ? fingerprint(w.nodes.filter((n) => depthOf(n.path) === 2)) : undefined;
+      if (!merged && walked && knownAccountKey && walked !== knownAccountKey) { resetAccountState(); return; }
+      const acct = (merged ? knownAccountKey : undefined) ?? walked ?? (await currentAccountKey(svc));
       if (!acct || shuttingDown || invalidationSeq !== startSeq) return;
       knownAccountKey = acct;
       const cur = loadDisk();
@@ -834,7 +895,8 @@ async function diskLookup(svc: DriveService, p: WalkParams, signal: AbortSignal 
   if (!indexEnabled() || indexMaxAgeMs() <= 0) return undefined;
   const find = () => pick(diskCandidates(), p.root, p.maxDepth, p.key, p.excludeKey, p.exclude);
   if (!find()) return undefined;
-  if ((await verifyDisk(svc, signal)) !== "match") { check.failed = true; return undefined; }
+  const epoch = accountEpoch;
+  if ((await verifyDisk(svc, signal)) !== "match" || epoch !== accountEpoch) { check.failed = true; return undefined; }
   const hit = find(); // the file may have been invalidated or discarded while we checked the account
   if (!hit) return undefined;
   const res = fromCache(hit.e, p.root, p.maxDepth, p.exclude, hit.exact);
@@ -1003,8 +1065,13 @@ function invalidateEntry(e: IndexEntry, p: string): IndexEntry | undefined {
 
 /** Called after the server itself writes at `path`: cached walks that contain it go, the saved index loses only what the write touched. */
 export function invalidatePath(path: string): void {
-  const p = stripTrailingSlashes(path);
-  const related = (root: string) => isUnder(root, p) || isUnder(p, root);
+  invalidatePaths([path]);
+}
+
+/** invalidatePath for one change that touched many paths: the saved index is read and rewritten once. */
+export function invalidatePaths(paths: string[]): void {
+  const all = [...new Set(paths.map(stripTrailingSlashes))];
+  const related = (root: string) => all.some((p) => isUnder(root, p) || isUnder(p, root));
   invalidationSeq++;
   for (const [k, e] of cache) if (related(e.root)) cache.delete(k);
   for (const r of refreshes.values()) {
@@ -1013,7 +1080,9 @@ export function invalidatePath(path: string): void {
     // A foreground walk someone still waits for finishes for them (as before) but is not cached.
     if (!r.fg || r.fg.waiters === 0) r.controller.abort(new Error("walk superseded"));
   }
-  const apply = (entries: IndexEntry[]) => entries.map((e) => invalidateEntry(e, p)).filter((e): e is IndexEntry => e !== undefined);
+  const apply = (entries: IndexEntry[]) => entries
+    .map((e) => all.reduce<IndexEntry | undefined>((kept, p) => kept && invalidateEntry(kept, p), e))
+    .filter((e): e is IndexEntry => e !== undefined);
   // Memory first: nothing related may be served from the loaded state, whatever happens to the file.
   if (disk) {
     const keepMem = apply(disk.entries);
@@ -1036,12 +1105,7 @@ export function invalidatePath(path: string): void {
 export function resetWalkCacheForTests(): void {
   limiter = undefined;
   abortBackgroundRefreshes();
-  refreshes.clear();
-  cache.clear();
-  disk = undefined;
-  diskVerified = undefined;
-  knownAccountKey = undefined;
-  refreshFailedAt.clear();
+  resetAccountState();
   shuttingDown = false;
 }
 

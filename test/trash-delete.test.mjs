@@ -13,7 +13,7 @@ const item = (name, uid) => ({ name, uid, type: "file", trashTime: "2026-11-01T1
 describe("DriveService.delete by uid in /photos-trash", () => {
   function service(folders) {
     const calls = [];
-    const drive = new DriveService(async (args) => { calls.push(args); return args[1] === "list" ? folders[args[2]] : []; });
+    const drive = new DriveService(async (args) => { calls.push(args); return args[1] === "list" ? folders[args[2]] : [{ uid: "x", ok: true }]; });
     return { drive, calls, mutations: () => calls.filter((c) => c[1] !== "list") };
   }
   const FOLDERS = { "/trash": [item("a.txt", "t1")], "/photos-trash": [item("p.jpg", "p1"), item("d.jpg", "d1"), item("d.jpg", "d2")] };

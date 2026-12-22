@@ -1,4 +1,5 @@
-import { open, mkdir, realpath, lstat, stat, copyFile } from "node:fs/promises";
+import { open, mkdir, realpath, lstat, stat, copyFile, access, link, rename, unlink } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 import { constants as fsc } from "node:fs";
 import { join, resolve, dirname, basename, relative, isAbsolute, sep } from "node:path";
 import { assertWriteTargetAllowed } from "./localguard.js";
@@ -168,7 +169,7 @@ export class SyncFileExistsError extends Error {
   }
 }
 
-/** `exclusive`: create only (O_EXCL); throws SyncFileExistsError instead of overwriting a file that appeared meanwhile. */
+/** `exclusive`: create only; throws SyncFileExistsError instead of overwriting a file that appeared meanwhile. */
 export async function writeSyncFile(
   syncRoot: string,
   remotePath: string,
@@ -207,23 +208,58 @@ export async function writeSyncFile(
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
   }
 
-  let fh;
+  await serialized(target, () => replaceAtomically(target, remotePath, content, opts.exclusive === true));
+}
+
+const pending = new Map<string, Promise<unknown>>();
+
+/** Writes to one target run one after another. */
+async function serialized(key: string, fn: () => Promise<void>): Promise<void> {
+  const run = (pending.get(key) ?? Promise.resolve()).then(fn, fn);
+  pending.set(key, run);
+  try { await run; } finally { if (pending.get(key) === run) pending.delete(key); }
+}
+
+async function writeNew(path: string, content: string, mode: number | undefined): Promise<void> {
+  const fh = await open(path, fsc.O_WRONLY | fsc.O_CREAT | fsc.O_EXCL | NOFOLLOW, mode ?? 0o644);
   try {
-    fh = await open(
-      target,
-      fsc.O_WRONLY | fsc.O_CREAT | (opts.exclusive ? fsc.O_EXCL : fsc.O_TRUNC) | NOFOLLOW,
-      0o644
-    );
-  } catch (e) {
-    if (opts.exclusive && (e as NodeJS.ErrnoException).code === "EEXIST") throw new SyncFileExistsError(remotePath);
-    throw e;
-  }
-  try {
-    if (!(await fh.stat()).isFile()) {
-      throw new Error(`${remotePath} is not a regular file.`);
-    }
+    if (mode !== undefined) await fh.chmod(mode); // the umask does not apply to a mode that is being preserved
     await fh.writeFile(content, "utf8");
+    await fh.sync();
   } finally {
     await fh.close();
+  }
+}
+
+/** The content goes to a sibling temp file first: a full disk or a killed process leaves the old file whole. */
+async function replaceAtomically(target: string, remotePath: string, content: string, exclusive: boolean): Promise<void> {
+  let mode: number | undefined;
+  try {
+    const st = await lstat(target);
+    if (exclusive) throw new SyncFileExistsError(remotePath);
+    if (!st.isFile()) throw new Error(`${remotePath} is not a regular file.`);
+    await access(target, fsc.W_OK); // a rename would otherwise replace a read-only file
+    mode = st.mode & 0o777;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
+  const tmp = join(dirname(target), `.pdmcp-tmp-${randomBytes(8).toString("hex")}`);
+  try {
+    await writeNew(tmp, content, mode);
+    if (!exclusive) {
+      await rename(tmp, target);
+      return;
+    }
+    try {
+      await link(tmp, target); // fails on an existing target, which rename would replace
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "EEXIST") throw e;
+      await writeNew(target, content, undefined); // no hard links on this file system: still create-only
+    }
+  } catch (e) {
+    if (exclusive && (e as NodeJS.ErrnoException).code === "EEXIST") throw new SyncFileExistsError(remotePath);
+    throw e;
+  } finally {
+    await unlink(tmp).catch(() => undefined); // already gone after a successful rename
   }
 }

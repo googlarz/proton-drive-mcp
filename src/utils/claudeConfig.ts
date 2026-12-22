@@ -75,6 +75,28 @@ export function buildEntry(cliPath: string, syncPath?: string): McpEntry {
   return { command: process.execPath, args: [entryPath], env };
 }
 
+/**
+ * What `setup-claude-desktop` writes over an existing entry: it manages command, args, PROTON_DRIVE_BIN and, when given,
+ * PROTON_DRIVE_SYNC_PATH. Every other env key (mode, roots, approval, audit log, ...) and field survives.
+ */
+export function planPinnedEntry(file: string, fresh: McpEntry): { entry: McpEntry; preservedEnvKeys: string[]; preservedFields: string[] } {
+  const none = { entry: fresh, preservedEnvKeys: [], preservedFields: [] };
+  if (!existsSync(file)) return none;
+  const servers = parseConfig(file)["mcpServers"] as Record<string, unknown> | undefined;
+  const current = servers?.[SERVER_KEY];
+  if (current === undefined) return none;
+  if (!current || typeof current !== "object" || Array.isArray(current)) {
+    throw new Error(`mcpServers["${SERVER_KEY}"] in ${file} is not an object; refusing to modify it.`);
+  }
+  const cur = current as Record<string, unknown>;
+  const curEnv = cur["env"] && typeof cur["env"] === "object" && !Array.isArray(cur["env"]) ? (cur["env"] as Record<string, string>) : {};
+  return {
+    entry: { ...cur, command: fresh.command, args: fresh.args, env: { ...curEnv, ...fresh.env } } as McpEntry,
+    preservedEnvKeys: Object.keys(curEnv).filter((k) => !(k in fresh.env)),
+    preservedFields: Object.keys(cur).filter((k) => !["command", "args", "env"].includes(k)),
+  };
+}
+
 /** Entry for the `npx -y proton-drive-mcp` form: nothing is pinned to an install or cache path, except the CLI. */
 export function buildNpxEntry(cliPath: string): McpEntry {
   return { command: "npx", args: ["-y", "proton-drive-mcp"], env: { PROTON_DRIVE_BIN: cliPath } };

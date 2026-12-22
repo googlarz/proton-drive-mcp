@@ -2,11 +2,12 @@
 // Builds out/mcpb/proton-drive-mcp-<version>.mcpb. Pure JS, no native deps, so
 // one bundle works on every platform. `--write-tools` refreshes the tools list
 // in mcpb/manifest.json from the server's real tools/list.
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { probeServer } from "./mcp-probe.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
@@ -15,27 +16,9 @@ const isWindows = process.platform === "win32";
 const run = (cmd, args, opts) => execFileSync(cmd, args, { ...opts, shell: isWindows });
 
 /** Start dist/index.js (nonexistent CLI) and return [{name, description}] from tools/list. */
-export function listTools() {
-  return new Promise((resolve, reject) => {
-    const env = { ...process.env, PROTON_DRIVE_BIN: "/nonexistent/proton-drive" };
-    delete env.PROTON_DRIVE_SYNC_PATH;
-    const p = spawn(process.execPath, [join(root, "dist", "index.js")], { env, stdio: ["pipe", "pipe", "ignore"] });
-    p.stdin.on("error", () => {});
-    let buf = "";
-    const timer = setTimeout(() => { p.kill(); reject(new Error("tools/list timed out")); }, 20000);
-    p.stdout.on("data", (d) => {
-      buf += d;
-      const lines = buf.split("\n");
-      buf = lines.pop();
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        let m; try { m = JSON.parse(line); } catch { continue; }
-        if (m.id === 1) p.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n" + JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }) + "\n");
-        if (m.id === 2) { clearTimeout(timer); p.kill(); resolve(m.result.tools.map((t) => ({ name: t.name, description: oneLine(t.description) }))); }
-      }
-    });
-    p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "build-mcpb", version: "0" } } }) + "\n");
-  });
+export async function listTools() {
+  const { tools } = await probeServer(process.execPath, [join(root, "dist", "index.js")], root);
+  return tools.map((t) => ({ name: t.name, description: oneLine(t.description) }));
 }
 
 function oneLine(desc = "") {
@@ -60,6 +43,7 @@ if (process.argv[2] === "--write-tools") {
 }
 
 const staging = mkdtempSync(join(tmpdir(), "proton-drive-mcpb-"));
+const tool = mkdtempSync(join(tmpdir(), "proton-drive-mcpb-tool-"));
 try {
   // Stage a package.json copy (minus "prepare", which needs devDependencies) so
   // `npm ci --omit=dev` never touches the repo's node_modules.
@@ -70,15 +54,21 @@ try {
   cpSync(join(root, "dist"), join(staging, "dist"), { recursive: true });
   cpSync(join(root, "mcpb", "launcher.mjs"), join(staging, "launcher.mjs"));
   cpSync(join(root, "LICENSE"), join(staging, "LICENSE"));
-  cpSync(join(root, "README.md"), join(staging, "README.md"));
+  for (const doc of ["README.md", "CHANGELOG.md", "SECURITY.md", "THREAT_MODEL.md", "docs/GUIDE.md"]) cpSync(join(root, doc), join(staging, doc), { recursive: true });
   writeFileSync(join(staging, "manifest.json"), JSON.stringify(manifest, null, 2));
 
   const outDir = join(root, "out", "mcpb");
   mkdirSync(outDir, { recursive: true });
   const outFile = join(outDir, `proton-drive-mcp-${pkg.version}.mcpb`);
-  run("npx", ["--yes", "@anthropic-ai/mcpb@2.1.2", "validate", join(staging, "manifest.json")], { cwd: root, stdio: "inherit" });
-  run("npx", ["--yes", "@anthropic-ai/mcpb@2.1.2", "pack", staging, outFile], { cwd: root, stdio: "inherit" });
+  // The packer is installed from its own lockfile (scripts/mcpb-tool), not resolved afresh by `npx`. It is kept out of
+  // the project lockfile: it is a build tool whose tree the CI dependency audit of this package should not include.
+  cpSync(join(root, "scripts", "mcpb-tool"), tool, { recursive: true, filter: (p) => !p.includes("node_modules") });
+  run("npm", ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: tool, stdio: "inherit" });
+  const mcpb = join(tool, "node_modules", "@anthropic-ai", "mcpb", "dist", "cli", "cli.js");
+  execFileSync(process.execPath, [mcpb, "validate", join(staging, "manifest.json")], { cwd: root, stdio: "inherit" });
+  execFileSync(process.execPath, [mcpb, "pack", staging, outFile], { cwd: root, stdio: "inherit" });
   console.log(`Built ${outFile}`);
 } finally {
   rmSync(staging, { recursive: true, force: true });
+  rmSync(tool, { recursive: true, force: true });
 }

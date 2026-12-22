@@ -27,6 +27,12 @@ export interface CleanupItem {
   kind: CleanupKind;
   /** Duplicates only: path of the copy that stays. */
   keeps?: string;
+  /** Duplicates only. With revision and keepsRevision: ties the approval to these exact files, not just to their paths. */
+  keepsUid?: string;
+  revision?: string;
+  keepsRevision?: string;
+  /** Duplicates only (verify: true): this copy is shared, or its share status is unknown, so trashing it can take someone's access away. */
+  shared?: true;
 }
 
 export interface CleanupInput {
@@ -77,6 +83,9 @@ const REASON = {
   sharedFolder: "shared, in a shared folder or link, or share status unknown (left for a manual decision)",
 };
 
+/** A listed name of "." or ".." would make the built path mean another folder (user-typed paths refuse them too). */
+const hasDotSegment = (p: string): boolean => p.split("/").some((s) => s === "." || s === "..");
+
 const refuse = (reason: string): CleanupPlan => ({ ok: false, reason });
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -84,6 +93,35 @@ const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 type Share = 0 | 1 | 2;
 const ownShare = (n: WalkNode): Share =>
   n.isShared === true || n.isSharedByUrl === true ? 2 : n.isShared === undefined && n.isSharedByUrl === undefined ? 1 : 0;
+
+/**
+ * The emptiness rule of the planner and drive_checkup: "empty" = no file anywhere below, and no folder the walk did not open
+ * (excluded names such as .git). `nodes` supplies the children, found by path and by parentUid.
+ */
+export function emptinessOf(nodes: WalkNode[], exclude: Set<string> = new Set(DEFAULT_EXCLUDE)) {
+  const kids = new Map<string, Map<string, WalkNode>>();
+  const addKid = (key: string, n: WalkNode) => { (kids.get(key) ?? kids.set(key, new Map()).get(key)!).set(n.uid, n); };
+  for (const n of nodes) {
+    addKid("p:" + parentPath(n.path), n);
+    if (n.parentUid) addKid("u:" + n.parentUid, n);
+  }
+  const childrenOf = (f: WalkNode): WalkNode[] => {
+    const m = new Map<string, WalkNode>();
+    for (const k of ["p:" + f.path, "u:" + f.uid]) for (const [u, c] of kids.get(k) ?? []) if (u !== f.uid) m.set(u, c);
+    return [...m.values()];
+  };
+  const memo = new Map<string, boolean>();
+  const isEmpty = (f: WalkNode, seen = new Set<string>()): boolean => {
+    const hit = memo.get(f.uid);
+    if (hit !== undefined) return hit;
+    if (seen.has(f.uid)) return false;
+    seen.add(f.uid);
+    const r = !exclude.has(baseName(f.path)) && childrenOf(f).every((c) => c.type === "folder" && isEmpty(c, seen));
+    memo.set(f.uid, r);
+    return r;
+  };
+  return { childrenOf, isEmpty };
+}
 
 export function planCleanup(input: CleanupInput): CleanupPlan {
   const cap = input.cap ?? CLEANUP_CAP;
@@ -102,6 +140,7 @@ export function planCleanup(input: CleanupInput): CleanupPlan {
   const under = input.nodes.filter((n) => typeof n.path === "string" && (n.path === root || inside(n.path)));
   if (under.some((n) => !usable(n))) return refuse("the listing has an entry without a usable uid under the path; cleanup needs every entry identified");
   if (new Set(under.map((n) => n.uid)).size !== under.length) return refuse("the listing has two entries with the same uid under the path; cleanup needs unique entries");
+  if (new Set(under.map((n) => n.path)).size !== under.length) return refuse("the listing has two items with the same path under the path; the CLI addresses items by path, so it cannot be told which one a change would reach");
   const nodes = input.nodes.filter(usable); // only entries outside the path can be uid-less here, and they are ignored below
   const byUid = new Map<string, WalkNode>();
   const byPath = new Map<string, WalkNode>();
@@ -135,9 +174,10 @@ export function planCleanup(input: CleanupInput): CleanupPlan {
 
   const eligible: CleanupItem[] = [];
   const keeperUids = new Set<string>();
-  const itemOf = (n: WalkNode, kind: CleanupKind, keeps?: string): CleanupItem => ({
+  const revisionOf = (n: WalkNode) => canonical([n.revisionId ?? null, n.size ?? null, n.mtime ?? null, n.uploadedAt ?? null, n.sha1 ?? null]);
+  const itemOf = (n: WalkNode, kind: CleanupKind, keeper?: WalkNode): CleanupItem => ({
     path: n.path, uid: n.uid, parentUid: n.parentUid, name: baseName(n.path), size: kind === "duplicate" ? n.size ?? 0 : 0, kind,
-    ...(keeps === undefined ? {} : { keeps }),
+    ...(keeper === undefined ? {} : { keeps: keeper.path, keepsUid: keeper.uid, revision: revisionOf(n), keepsRevision: revisionOf(keeper) }),
   });
 
   if (fixes.has("duplicates")) {
@@ -148,7 +188,7 @@ export function planCleanup(input: CleanupInput): CleanupPlan {
       if (!members.every((m) => inside(m.path))) return skip(REASON.outside, rest.length);
       if (!identical) return skip(REASON.notIdentical, rest.length);
       if (checkShare && !members.every((m) => chainShare(m) === 0)) return skip(REASON.shared, rest.length);
-      for (const m of rest) eligible.push(itemOf(m, "duplicate", keeper.path));
+      for (const m of rest) eligible.push({ ...itemOf(m, "duplicate", keeper), ...(chainShare(m) === 0 ? {} : { shared: true as const }) });
     };
 
     if (input.verifiedGroups) {
@@ -172,32 +212,8 @@ export function planCleanup(input: CleanupInput): CleanupPlan {
   }
 
   if (fixes.has("empty-folders")) {
-    const exclude = new Set(input.exclude ?? DEFAULT_EXCLUDE);
     const folders = nodes.filter((n) => n.type === "folder" && inside(n.path));
-    const kids = new Map<string, Map<string, WalkNode>>();
-    const addKid = (key: string, n: WalkNode) => { (kids.get(key) ?? kids.set(key, new Map()).get(key)!).set(n.uid, n); };
-    for (const n of nodes) {
-      if (!inside(n.path)) continue;
-      addKid("p:" + parentPath(n.path), n);
-      if (n.parentUid) addKid("u:" + n.parentUid, n);
-    }
-    const childrenOf = (f: WalkNode): WalkNode[] => {
-      const m = new Map<string, WalkNode>();
-      for (const k of ["p:" + f.path, "u:" + f.uid]) for (const [u, c] of kids.get(k) ?? []) if (u !== f.uid) m.set(u, c);
-      return [...m.values()];
-    };
-
-    // "Empty" = no file anywhere below, and no folder the walk did not open (excluded names such as .git).
-    const emptyMemo = new Map<string, boolean>();
-    const isEmpty = (f: WalkNode, seen = new Set<string>()): boolean => {
-      const hit = emptyMemo.get(f.uid);
-      if (hit !== undefined) return hit;
-      if (seen.has(f.uid)) return false;
-      seen.add(f.uid);
-      const r = !exclude.has(baseName(f.path)) && childrenOf(f).every((c) => c.type === "folder" && isEmpty(c, seen));
-      emptyMemo.set(f.uid, r);
-      return r;
-    };
+    const { childrenOf, isEmpty } = emptinessOf(nodes.filter((n) => inside(n.path)), new Set(input.exclude ?? DEFAULT_EXCLUDE));
     const subMemo = new Map<string, Share>();
     const subtreeShare = (f: WalkNode): Share => {
       const hit = subMemo.get(f.uid);
@@ -230,6 +246,7 @@ export function planCleanup(input: CleanupInput): CleanupPlan {
   for (const it of eligible) {
     if (keeperUids.has(it.uid) || seenUids.has(it.uid) || !inside(it.path)) continue; // never a keeper, a repeat or anything outside the path
     seenUids.add(it.uid);
+    if (hasDotSegment(it.path)) { skip("a name of '.' or '..' cannot be addressed safely", 1); continue; }
     if ((input.trashNames.get(it.name) ?? 0) > 0 || (batchNames.get(it.name) ?? 0) > 1) { skip(TRASH_NAME_REASON, 1); continue; }
     items.push(it);
   }
@@ -255,11 +272,17 @@ export function planFingerprint(plan: CleanupPlanOk): string {
  * Approval-dialog data: the paths to trash and, in parallel, the copy each one keeps ("" for an empty folder). Raw strings (the gate escapes
  * them and prints each on its own line). Not truncated here; CLEANUP_CAP keeps the list within what the dialog shows in full.
  */
-export function summarizeForDialog(plan: CleanupPlanOk): { trash: string[]; keeps: string[] } {
-  return { trash: plan.items.map((i) => i.path), keeps: plan.items.map((i) => (i.kind === "duplicate" ? i.keeps ?? "" : "")) };
+export function summarizeForDialog(plan: CleanupPlanOk): { trash: string[]; keeps: string[]; sharedCopies?: string[] } {
+  return {
+    trash: plan.items.map((i) => i.path), keeps: plan.items.map((i) => (i.kind === "duplicate" ? i.keeps ?? "" : "")),
+    // Parallel to trash too, and only there when something is shared.
+    ...(plan.items.some((i) => i.shared) ? { sharedCopies: plan.items.map((i) => (i.shared ? "shared" : "")) } : {}),
+  };
 }
 
 /** Plan-output samples ("trash X (keeps Y)"), at most `n` (plan 3.2 / 3.8: 10). */
 export function planSamples(plan: CleanupPlanOk, n = 10): string[] {
-  return plan.items.slice(0, n).map((i) => (i.kind === "duplicate" ? `trash ${i.path} (keeps ${i.keeps})` : `trash ${i.path} (empty folder)`));
+  // Shared copies first: they must not fall outside the sample.
+  const items = [...plan.items].sort((a, b) => Number(b.shared === true) - Number(a.shared === true));
+  return items.slice(0, n).map((i) => (i.kind === "duplicate" ? `trash ${i.path} (keeps ${i.keeps})${i.shared ? " [shared, or share status unknown]" : ""}` : `trash ${i.path} (empty folder)`));
 }
