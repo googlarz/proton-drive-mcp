@@ -77,7 +77,7 @@
     "access": "public"
   },
   "optionalDependencies": {
-    "fflate": "0.8.3",
+    "fflate": "0.8.4",
     "unpdf": "1.9.1"
   }
 }
