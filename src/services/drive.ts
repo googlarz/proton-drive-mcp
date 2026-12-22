@@ -11,18 +11,34 @@ import type {
   ShareRole,
   ShareStatus,
   TransferSummary,
+  UnverifiedTransfer,
   UploadResult,
 } from "../types/index.js";
 import { runDrive as defaultRunDrive, runDriveRaw as defaultRunDriveRaw, type RunOptions } from "../utils/subprocess.js";
 import { DriveCliError, DriveNotAuthenticatedError, DriveParseError } from "../utils/errors.js";
 import { hasControlChars, validateName, validateTrashPath } from "../utils/validation.js";
-import { invalidatePath } from "./walk.js";
+import { invalidatePath, invalidatePaths, resetAccountState } from "./walk.js";
 
 // A trashed item shows up in the trash listings, so cached trash walks go stale too.
-function invalidateTrashAnd(path: string): void {
-  invalidatePath(path);
-  invalidatePath("/trash");
-  invalidatePath("/photos-trash");
+function invalidateTrashAnd(...paths: string[]): void {
+  invalidatePaths([...paths, "/trash", "/photos-trash"]);
+}
+
+// Sharing, invitation and album commands change flags or listings that cached walks and audits hold. (The filesystem commands
+// invalidate in their own methods.) Empty = the command only reads.
+function staleAfter(args: string[]): string[] {
+  const [group, command] = args;
+  if (group === "sharing" && command !== "status") return [command === "set-url" ? args[2]! : args[args.length - 1]!, "/shared-by-me"];
+  if (group === "invitation" && command !== "list") return ["/shared-with-me"];
+  if ((group === "album" && command !== "list" && command !== "photos") || (group === "photo" && command === "upload")) return ["/albums", "/photos"];
+  return [];
+}
+
+export class LinkStateChangedError extends Error {
+  constructor() {
+    super("The public link changed, or could not be read, since it was checked.");
+    this.name = "LinkStateChangedError";
+  }
 }
 
 type Runner = (args: string[], opts?: RunOptions) => Promise<unknown>;
@@ -91,6 +107,8 @@ export function joinRemote(parent: string, escapedName: string): string {
   return `${parent === "/" ? "" : parent}/${escapedName}`;
 }
 
+const brief = (err: unknown): string => (err instanceof Error ? err.message : String(err)).slice(0, 300);
+
 // filesystem move/copy/trash/restore/delete all accept multiple paths in one
 // call and report per-item success as an array of {uid, ok, error} — NOT via
 // a non-zero exit code. Confirmed live: a name collision at the destination
@@ -110,8 +128,29 @@ const READABLE_ERRORS: Record<string, string> = {
   "Add to album|APICodeError|2500": "that photo is already in the album",
 };
 
+// `filesystem move|copy|trash|delete|restore` answer with one {uid, ok, error} per item. Anything else (no output, a short
+// array, entries without ok:true) does not say what happened to the items, so it is never success.
+function assertItemsConfirmed(result: unknown, action: string, expected: number): void {
+  assertItemsOk(result, action);
+  if (Array.isArray(result) && result.length === expected && result.every((i) => (i as { ok?: unknown } | null)?.ok === true)) return;
+  throw new DriveParseError(
+    `${action}: the CLI did not confirm the outcome (expected ${expected} per-item result(s)). ` +
+    "What was applied is unknown; check with drive_list before retrying.",
+  );
+}
+
+function assertNoFailedCount(result: unknown, action: string): void {
+  const r = result as { failed?: unknown; failedItems?: unknown } | null | undefined;
+  const count = r?.failedItems ?? r?.failed;
+  if (typeof count === "number" && count > 0) throw new Error(`${action} failed for ${count} item(s).`);
+}
+
+// For commands whose success shape is not pinned down: only an explicit failure is an error.
 function assertItemsOk(result: unknown, action: string): void {
-  if (!Array.isArray(result)) return;
+  if (!Array.isArray(result)) {
+    if ((result as { ok?: unknown } | null)?.ok === false) assertItemsOk([result], action);
+    return;
+  }
   for (const item of result as Record<string, unknown>[]) {
     if (item && item.ok === false) {
       const err = (item.error ?? {}) as Record<string, unknown>;
@@ -222,7 +261,16 @@ export class DriveService {
   private readonly runRaw: RawRunner;
 
   constructor(runner?: Runner, rawRunner?: RawRunner) {
-    this.run = runner ?? defaultRunDrive;
+    const run: Runner = runner ?? defaultRunDrive;
+    // finally: a call that failed part way may still have changed something.
+    this.run = async (...call) => {
+      try {
+        return await run(...call);
+      } finally {
+        const stale = staleAfter(call[0]);
+        if (stale.length) invalidatePaths(stale);
+      }
+    };
     this.runRaw = rawRunner ?? defaultRunDriveRaw;
   }
 
@@ -243,7 +291,8 @@ export class DriveService {
   }
 
   async authLogout(): Promise<void> {
-    await this.run(["auth", "logout"]);
+    // Also after a failed logout: the session may be gone anyway, and dropping caches costs only a re-read.
+    try { await this.run(["auth", "logout"]); } finally { resetAccountState(); }
   }
 
   // `version` ignores --json entirely and always prints plain text:
@@ -280,10 +329,10 @@ export class DriveService {
 
   // list() plus each item's raw CLI node, for callers (the tree walker) that need
   // fields DriveFile drops: uid chain, revision mtime, claimed sha1, share flags.
-  async listEntries(remotePath: string, opts: { includeUid?: boolean; type?: "file" | "folder"; requireOutput?: boolean } = {}): Promise<{ item: Record<string, unknown>; file: DriveFile }[]> {
+  // An empty folder lists as [] (the real CLI does that for empty listings), so no output at all is a failed listing.
+  async listEntries(remotePath: string, opts: { includeUid?: boolean; type?: "file" | "folder" } = {}): Promise<{ item: Record<string, unknown>; file: DriveFile }[]> {
     const result = await this.run(opts.type ? ["filesystem", "list", "-t", opts.type, remotePath] : ["filesystem", "list", remotePath]);
-    if (result === null && opts.requireOutput) throw new DriveParseError(`The CLI returned no output when listing ${remotePath}.`);
-    if (result === null) return [];
+    if (result === null) throw new DriveParseError(`The CLI returned no output when listing ${remotePath}.`);
     if (!Array.isArray(result)) throw new DriveParseError(`Expected array from list, got: ${JSON.stringify(result).slice(0, 100)}`);
     // The CLI's order changes between calls and callers page by re-listing, so
     // impose a total order: name, then uid (names are not unique).
@@ -297,7 +346,8 @@ export class DriveService {
     if (item.name === undefined && typeof item.path === "string") {
       return { name: item.path.replace(/^\//, ""), path: item.path, type: "folder" as const };
     }
-    const name = unwrapResult(item.name, "[unnamed]");
+    const verified = unwrapResult(item.name);
+    const name = verified || "[unnamed]";
     const rev = (item.activeRevision ?? {}) as Record<string, unknown>;
     const file: DriveFile = {
       name,
@@ -308,6 +358,8 @@ export class DriveService {
       modifiedAt: typeof item.modificationTime === "string" ? item.modificationTime : undefined,
       mimeType: typeof item.mediaType === "string" ? item.mediaType : undefined,
       ...revisionMeta(item),
+      // The path above is made up then: it must never be handed back to the CLI for a change.
+      ...(verified ? {} : { nameUnavailable: true }),
     };
     if (opts.includeUid) {
       file.uid = typeof item.uid === "string" ? item.uid : undefined;
@@ -419,7 +471,11 @@ export class DriveService {
   // Renames in place — does not move to a different folder. Returns the
   // renamed node (raw pass-through).
   async rename(remotePath: string, newName: string): Promise<unknown> {
-    try { return await this.run(["filesystem", "rename", remotePath, newName]); } finally { invalidatePath(remotePath); }
+    try {
+      const result = await this.run(["filesystem", "rename", remotePath, newName]);
+      assertItemsOk(result, "Rename");
+      return result;
+    } finally { invalidatePath(remotePath); }
   }
 
   // The CLI has no single "move to any full path" command — `move` only
@@ -456,7 +512,7 @@ export class DriveService {
     }
 
     if (src.name === dst.name) {
-      assertItemsOk(await this.run(["filesystem", "move", sourcePath, dst.parent]), "Move");
+      await this.moveOne(sourcePath, dst.parent);
       return;
     }
 
@@ -479,34 +535,70 @@ export class DriveService {
       throw new Error(`Destination already exists: ${destinationPath}${hint}`);
     }
 
+    // Two calls that address the item by path: check before the second (and after it) that the path still names the same item.
+    const uid = await this.uidAt(sourcePath);
+    if (!uid) throw new Error(`Source not found or listed without a uid: ${sourcePath}. Nothing was moved.`);
+
     if (!dstNames.has(unescapeName(src.name))) {
-      assertItemsOk(await this.run(["filesystem", "move", sourcePath, dst.parent]), "Move");
+      await this.moveOne(sourcePath, dst.parent);
       const movedPath = joinRemote(dst.parent, src.name);
+      try {
+        await this.assertSameItem(movedPath, uid);
+      } catch (err) {
+        throw new Error(`Moved to ${dst.parent}, but the item could not be checked there (${brief(err)}), so it was not renamed to '${dst.name}'. Check ${dst.parent} with drive_list.`);
+      }
       try {
         await this.rename(movedPath, dst.name);
       } catch (err) {
-        const why = err instanceof Error ? err.message : String(err);
-        throw new Error(`Moved to ${dst.parent} but renaming to '${dst.name}' failed (${why}). The item is now at ${movedPath}.`);
+        throw new Error(`Moved to ${dst.parent} but renaming to '${dst.name}' failed (${brief(err)}). ${await this.whereIs(uid, [movedPath, destinationPath])}`);
       }
-      return;
+    } else {
+      // Interim-name collision in the destination folder: rename in place first.
+      await this.rename(sourcePath, dst.name);
+      const renamedPath = joinRemote(src.parent, escapeNameForPath(dst.name));
+      try {
+        await this.assertSameItem(renamedPath, uid);
+        await this.moveOne(renamedPath, dst.parent);
+      } catch (err) {
+        try {
+          await this.assertSameItem(renamedPath, uid);
+          await this.rename(renamedPath, unescapeName(src.name));
+        } catch { /* best effort rollback */ }
+        throw new Error(`Move to ${destinationPath} failed (${brief(err)}). ${await this.whereIs(uid, [sourcePath, renamedPath, destinationPath])}`);
+      }
     }
+    if ((await this.uidAt(destinationPath).catch(() => undefined)) !== uid) {
+      throw new Error(`Moved, but ${destinationPath} could not be verified as the item that was at ${sourcePath}. Check both folders with drive_list.`);
+    }
+  }
 
-    // Interim-name collision in the destination folder: rename in place first.
-    await this.rename(sourcePath, dst.name);
-    const renamedPath = joinRemote(src.parent, escapeNameForPath(dst.name));
-    try {
-      assertItemsOk(await this.run(["filesystem", "move", renamedPath, dst.parent]), "Move");
-    } catch (err) {
-      try { await this.rename(renamedPath, unescapeName(src.name)); } catch { /* best effort rollback */ }
-      throw err;
+  private async moveOne(sourcePath: string, parent: string): Promise<void> {
+    assertItemsConfirmed(await this.run(["filesystem", "move", sourcePath, parent]), "Move", 1);
+  }
+
+  /** uid of the one item listed at `path`; undefined when none, or more than one, is there. */
+  private async uidAt(path: string): Promise<string | undefined> {
+    const found = (await this.list(splitRemotePath(path).parent, { includeUid: true })).filter((f) => f.path === path && !f.nameUnavailable);
+    return found.length === 1 ? found[0].uid : undefined;
+  }
+
+  /** Where the item with `uid` is now, looked up among `paths`; claims nothing it cannot see. */
+  private async whereIs(uid: string, paths: string[]): Promise<string> {
+    for (const p of paths) {
+      if ((await this.uidAt(p).catch(() => undefined)) === uid) return `The item is now at ${p}.`;
     }
+    return `Where the item is now could not be checked: look at ${paths.join(" and ")} with drive_list.`;
+  }
+
+  private async assertSameItem(path: string, uid: string): Promise<void> {
+    if ((await this.uidAt(path)) !== uid) throw new Error(`${path} is no longer there or is a different item now; it was left alone`);
   }
 
   // `filesystem delete` permanently deletes — but only items already inside
   // /trash or /photos-trash (checked here; the CLI rejects live paths too). No
   // --confirm flag exists on the CLI side; our own confirmed-gate lives in the MCP layer.
-  async delete(remotePath?: string, uid?: string): Promise<void> {
-    await this.deleteResolved((await this.resolveDeleteTarget(remotePath, uid)).target);
+  async delete(remotePath?: string, uid?: string): Promise<boolean> {
+    return this.deleteResolved((await this.resolveDeleteTarget(remotePath, uid)).target);
   }
 
   /**
@@ -531,9 +623,27 @@ export class DriveService {
     return { ...found, target: validateTrashPath(found.target) };
   }
 
-  /** `target` must come from resolveDeleteTarget. */
-  async deleteResolved(target: string): Promise<void> {
-    try { assertItemsOk(await this.run(["filesystem", "delete", target]), "Delete"); } finally { invalidatePath(target); }
+  /** `target` must come from resolveDeleteTarget. False when the CLI did not confirm the delete: it may or may not have happened. */
+  async deleteResolved(target: string): Promise<boolean> {
+    try {
+      const result = await this.runUnpinned(["filesystem", "delete", target], "Delete");
+      assertNoFailedCount(result, "Delete");
+      return Array.isArray(result) && result.length === 1 && (result[0] as { ok?: unknown } | null)?.ok === true;
+    } finally { invalidatePath(target); }
+  }
+
+  // For the commands whose output is not confirmed on the real CLI (permanent delete, photo transfers): an explicit failure
+  // is an error; output that is missing or not JSON is returned as undefined, for the caller to report as unverified.
+  private async runUnpinned(args: string[], action: string): Promise<unknown> {
+    let result: unknown;
+    try {
+      result = await this.run(args);
+    } catch (err) {
+      if (err instanceof DriveParseError) return undefined;
+      throw err;
+    }
+    assertItemsOk(result, action);
+    return result;
   }
 
   // Sharing
@@ -636,15 +746,18 @@ export class DriveService {
   // without a password/expiration silently turned a password-protected link
   // into an open one (same URL), and setting only a password cleared an
   // existing expiration. When that is about to happen, say so.
+  // `stillAsApproved` gets the link's state read right before the change; a state it rejects, or none, stops the call.
   async shareSetUrl(
     remotePath: string,
     role: Exclude<ShareRole, "admin"> = "viewer",
     password?: string,
-    expiration?: string
+    expiration?: string,
+    stillAsApproved?: (now: ShareStatus) => boolean
   ): Promise<PublicLink> {
     let droppedProtection = false;
-    if (!password || !expiration) {
+    if (stillAsApproved || !password || !expiration) {
       const before = await this.shareStatus(remotePath).catch(() => undefined);
+      if (stillAsApproved && !(before && stillAsApproved(before))) throw new LinkStateChangedError();
       droppedProtection = Boolean((!password && before?.sharePasswordProtected) || (!expiration && before?.shareUrlExpiresAt));
     }
     const args = ["sharing", "set-url", remotePath, "--role", role];
@@ -680,14 +793,13 @@ export class DriveService {
   // Confirmed live: two trashed items with the same name both list as
   // /trash/<name>, so restore/delete by that path is ambiguous. uid (and the
   // trash time, when the CLI provides it) let the caller tell them apart.
-  // An empty trash lists as [] (the real CLI does that for empty listings), so no output at all is a failed listing.
   // Callers rely on it for uniqueness checks and before permanent deletes.
   async listTrash(): Promise<DriveFile[]> {
-    return (await this.listEntries("/trash", { includeUid: true, requireOutput: true })).map((e) => e.file);
+    return (await this.listEntries("/trash", { includeUid: true })).map((e) => e.file);
   }
 
   async trash(remotePath: string): Promise<void> {
-    try { assertItemsOk(await this.run(["filesystem", "trash", remotePath]), "Trash"); } finally { invalidateTrashAnd(remotePath); }
+    try { assertItemsConfirmed(await this.run(["filesystem", "trash", remotePath]), "Trash", 1); } finally { invalidateTrashAnd(remotePath); }
   }
 
   // One batched CLI call; per-item failures surface through assertItemsOk, with
@@ -697,7 +809,7 @@ export class DriveService {
   }
 
   async bulkTrash(paths: string[]): Promise<void> {
-    try { await this.runBatch(["filesystem", "trash", ...paths], "Trash", paths.length); } finally { paths.forEach(invalidateTrashAnd); }
+    try { await this.runBatch(["filesystem", "trash", ...paths], "Trash", paths.length); } finally { invalidateTrashAnd(...paths); }
   }
 
   private async runBatch(args: string[], action: string, total: number): Promise<void> {
@@ -711,9 +823,9 @@ export class DriveService {
       throw err;
     }
     try {
-      assertItemsOk(result, action);
+      assertItemsConfirmed(result, action, total);
     } catch (err) {
-      const okCount = Array.isArray(result) ? (result as { ok?: boolean }[]).filter((i) => i && i.ok !== false).length : 0;
+      const okCount = Array.isArray(result) ? (result as { ok?: boolean }[]).filter((i) => i?.ok === true).length : 0;
       throw new Error(`${(err as Error).message} [${okCount} of ${total} items succeeded; verify with drive_list]`);
     }
   }
@@ -728,13 +840,33 @@ export class DriveService {
   async moveMany(sources: string[], destinationFolder: string): Promise<BatchItemResult[]> {
     try {
       return itemResults(await this.run(["filesystem", "move", ...sources, destinationFolder]), "Move");
-    } finally { sources.forEach(invalidatePath); invalidatePath(destinationFolder); }
+    } finally { invalidatePaths([...sources, destinationFolder]); }
   }
 
   async restore(remotePath?: string, uid?: string): Promise<void> {
-    const { target } = await this.resolveTrashTarget(remotePath, uid);
+    await this.restoreResolved((await this.resolveTrashTarget(remotePath, uid)).target);
+  }
+
+  /**
+   * The one listed item a restore would act on, without restoring. The MCP server runs this before it asks the user and again
+   * after, then passes `target` to restoreResolved. Outside the trash, or without a uid, there is nothing to bind an approval to.
+   */
+  async resolveRestoreTarget(remotePath?: string, uid?: string): Promise<TrashTarget> {
+    const path = remotePath === undefined ? undefined : validateTrashPath(remotePath, "restore");
+    const found = await this.resolveTrashTarget(path, uid);
+    if (!found.uid) {
+      throw new Error(`The trash listing gives no uid for ${found.target}, so this item cannot be told apart from another one with the same name. Nothing was restored. Restore it in the Proton Drive web or desktop app.`);
+    }
+    // A uid takes its path from the listed name, which another client may have set to "..". A name with control characters
+    // cannot pass the path check but can be restored by uid.
+    if (!hasControlChars(found.target)) validateTrashPath(found.target, "restore");
+    return found;
+  }
+
+  /** `target` must come from resolveTrashTarget. */
+  async restoreResolved(target: string): Promise<void> {
     // finally + "/": the original location is unknown, so drop every cached walk (trash included)
-    try { assertItemsOk(await this.run(["filesystem", "restore", target]), "Restore"); } finally { invalidatePath("/"); }
+    try { assertItemsConfirmed(await this.run(["filesystem", "restore", target]), "Restore", 1); } finally { invalidatePath("/"); }
   }
 
   // Confirmed live against CLI v0.8.0: restore/delete accept only /trash
@@ -748,9 +880,8 @@ export class DriveService {
   // photos, where a same-named pair is easy to end up with.
   // The lookup and the CLI call are two steps, so an item trashed under the
   // same name in between is not detected.
-  // `mustBeListed` (permanent delete): a listing that does not show the item, empty or missing ones included, proves
-  // nothing about uniqueness. Restore does not ask for it: it can be undone, and the CLI rejects what it cannot find.
-  // Only a permanent delete also looks a bare uid up in /photos-trash.
+  // A listing that does not show the item, empty ones included, proves nothing about uniqueness: refused for restore and delete.
+  // `mustBeListed` (permanent delete) also looks a bare uid up in /photos-trash.
   async resolveTrashTarget(remotePath?: string, uid?: string, mustBeListed = false): Promise<TrashTarget> {
     if (!remotePath && !uid) throw new Error("Provide path or uid (from drive_list_trash).");
     // Any path under a trash root is looked up, whatever its name holds (a trailing "\" included).
@@ -780,10 +911,13 @@ export class DriveService {
         "Restore or delete the intended item in the Proton Drive web or desktop app instead.",
       );
     }
-    if (mustBeListed && matches.length === 0) {
-      throw new Error(`The listing of /${listed} does not show ${target}, so it cannot be checked that exactly one item would be deleted. Nothing was deleted. List the trash again and pass the path or uid as it is shown there.`);
+    if (matches.length === 0) {
+      throw new Error(`The listing of /${listed} does not show ${target}, so it cannot be checked that exactly one item would be ${mustBeListed ? "deleted. Nothing was deleted" : "restored. Nothing was restored"}. List the trash again and pass the path or uid as it is shown there.`);
     }
-    return { target, uid: matches[0]?.uid };
+    if (matches[0].nameUnavailable) {
+      throw new Error(`The name of the trashed item with uid ${matches[0].uid ?? "?"} could not be verified, so the CLI cannot address it. Nothing was changed. Use the Proton Drive web or desktop app.`);
+    }
+    return { target, uid: matches[0].uid };
   }
 
   async emptyTrash(): Promise<void> {
@@ -795,7 +929,7 @@ export class DriveService {
   // duplicate an item inside its own folder.
   async copy(remoteSrc: string, remoteDst: string, newName?: string): Promise<void> {
     const args = ["filesystem", "copy", ...(newName ? ["--name", newName] : []), remoteSrc, remoteDst];
-    try { assertItemsOk(await this.run(args), "Copy"); } finally { invalidatePath(remoteDst); }
+    try { assertItemsConfirmed(await this.run(args), "Copy", 1); } finally { invalidatePath(remoteDst); }
   }
 
   async listInvitations(): Promise<DriveInvitation[]> {
@@ -843,7 +977,7 @@ export class DriveService {
       return {
         uid: typeof item.uid === "string" ? item.uid : undefined,
         name: unwrapResult(item.name, "[unnamed]"),
-        photoCount: typeof albumInfo.photoCount === "number" ? albumInfo.photoCount : 0,
+        photoCount: typeof albumInfo.photoCount === "number" ? albumInfo.photoCount : undefined, // unknown is not zero
         isShared: Boolean(item.isShared ?? false),
         creationTime: typeof item.creationTime === "string" ? item.creationTime : undefined,
       };
@@ -889,8 +1023,14 @@ export class DriveService {
       if (!album) {
         throw new Error(`Could not find album ${albumPath} in the album list to check that it is empty. Check the name with photos_list_albums, or pass force to delete it anyway.`);
       }
-      if (album.photoCount > 0) {
-        throw new Error(`Album ${albumPath} still contains ${album.photoCount} photo(s). Pass force to delete it anyway (the photos stay in your timeline).`);
+      let count = album.photoCount;
+      if (count === undefined) {
+        const photos = await this.run(["album", "photos", albumPath]);
+        if (!Array.isArray(photos)) throw new Error(`Cannot check that album ${albumPath} is empty: neither the album list nor its photo list says. Pass force to delete it anyway (the photos stay in your timeline).`);
+        count = photos.length;
+      }
+      if (count > 0) {
+        throw new Error(`Album ${albumPath} still contains ${count} photo(s). Pass force to delete it anyway (the photos stay in your timeline).`);
       }
     }
     const args = ["album", "delete", albumPath];
@@ -938,38 +1078,46 @@ export class DriveService {
     remotePaths: string[],
     localFolder: string,
     conflictStrategy: PhotoDownloadConflictStrategy = "skip"
-  ): Promise<TransferSummary> {
+  ): Promise<TransferSummary | UnverifiedTransfer> {
     // CLI 0.8.0 treats everything after /albums/ as the album name
     // ("Album not found: <album>/<photo>"), so album paths never work.
     const albumPath = remotePaths.find((p) => p.startsWith("/albums/"));
     if (albumPath) {
       throw new Error(`Cannot download ${albumPath}: album paths are not supported by photo download. Use the photo's /photos/<name> path instead.`);
     }
-    const result = await this.run([
+    const result = await this.runUnpinned([
       "photo", "download", ...remotePaths, localFolder,
       "--conflict-strategy", conflictStrategy,
-    ]);
-    return this.parseTransferSummary(result);
+    ], "Download");
+    return this.photoSummary(result, "Download");
   }
 
   async photoUpload(
     localPaths: string[],
     conflictStrategy: PhotoUploadConflictStrategy = "skip"
-  ): Promise<TransferSummary> {
-    const result = await this.run([
+  ): Promise<TransferSummary | UnverifiedTransfer> {
+    const result = await this.runUnpinned([
       "photo", "upload", ...localPaths,
       "--conflict-strategy", conflictStrategy,
-    ]);
-    return this.parseTransferSummary(result);
+    ], "Upload");
+    return this.photoSummary(result, "Upload");
+  }
+
+  private photoSummary(result: unknown, action: "Upload" | "Download"): TransferSummary | UnverifiedTransfer {
+    try {
+      return this.parseTransferSummary(result);
+    } catch {
+      assertNoFailedCount(result, action);
+      return { outcomeUnverified: true, note: `The CLI returned no recognised transfer summary, so it is unverified whether anything was transferred. Check the destination before relying on it or retrying the ${action.toLowerCase()}.` };
+    }
   }
 
   private parseTransferSummary(result: unknown): TransferSummary {
     const r = (result ?? {}) as Record<string, unknown>;
-    return {
-      transferredItems: typeof r.transferredItems === "number" ? r.transferredItems : 0,
-      transferredBytes: typeof r.transferredBytes === "number" ? r.transferredBytes : 0,
-      skippedItems: typeof r.skippedItems === "number" ? r.skippedItems : 0,
-      failedItems: typeof r.failedItems === "number" ? r.failedItems : 0,
-    };
+    const { transferredItems, transferredBytes, skippedItems, failedItems } = r;
+    if (typeof transferredItems !== "number" || typeof skippedItems !== "number" || typeof failedItems !== "number") {
+      throw new DriveParseError("The CLI returned no valid transfer summary, so the outcome is unknown. Check the destination before retrying.");
+    }
+    return { transferredItems, transferredBytes: typeof transferredBytes === "number" ? transferredBytes : 0, skippedItems, failedItems };
   }
 }

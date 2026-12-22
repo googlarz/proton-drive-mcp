@@ -76,10 +76,12 @@ export const TOOL_TITLES: Readonly<Record<string, string>> = {
 };
 
 // Rendering order of fields; anything else follows alphabetically. Keys come from server code, never from the model.
+// Short answers (who, what role, until when) come first, so that a very long path or list cannot push them out of sight.
 const FIELD_ORDER = [
+  "email", "inviter", "role", "expiration", "replacesExistingLink", "resetSettings", "password",
+  "roleChange", "passwordChange", "expirationChange", "itemCount", "totalBytes",
   "path", "paths", "sources", "sourcePath", "remotePath", "destinationPath", "destinationFolder", "newName", "localPath",
-  "album", "albumName", "name", "uid", "item", "inviter", "invitedFolder", "email", "role", "expiration", "replacesExistingLink", "resetSettings", "password",
-  "roleChange", "passwordChange", "expirationChange", "itemCount", "totalBytes", "trashItems",
+  "album", "albumName", "name", "uid", "item", "invitedFolder", "trashItems",
   "message", "content", "fileConflictStrategy", "folderConflictStrategy", "conflictStrategy",
   "fixes", "trash", "keeps", "id", "when", "restore", "moveBack",
 ];
@@ -155,12 +157,16 @@ function renderField(key: string, v: FieldValue, cut: ListCut): string[] {
  * own with a generous limit (600 characters before the middle is elided), so the copy that is kept is always visible. The cap of 50 items per
  * call (CLEANUP_CAP) keeps the whole list within what is shown in full; a longer list falls back to counts per folder of the trashed paths.
  */
-function renderCleanupList(trash: string[], keeps: string[], cut: ListCut): string[] {
+function renderCleanupList(trash: string[], keeps: string[], sharedCopies: string[], cut: ListCut): string[] {
   if (trash.length > cut.items) return renderList("trash", trash, cut);
   const head = cut.full ? Infinity : 400;
   return [
     `trash (${trash.length}):`,
-    ...trash.flatMap((t, i) => [`  - ${showValueStrict(t, head, 200)}`, keeps[i] ? `    keeps: ${showValueStrict(keeps[i], head, 200)}` : "    (empty folder)"]),
+    ...trash.flatMap((t, i) => [
+      `  - ${showValueStrict(t, head, 200)}`,
+      keeps[i] ? `    keeps: ${showValueStrict(keeps[i], head, 200)}` : "    (empty folder)",
+      ...(sharedCopies[i] ? ["    SHARED (or share status unknown): people with access to this copy lose it"] : []),
+    ]),
   ];
 }
 
@@ -178,7 +184,7 @@ export function renderOperation(op: Operation, cut: ListCut = DEFAULT_CUT): stri
   const rank = (k: string) => { const i = FIELD_ORDER.indexOf(k); return i < 0 ? FIELD_ORDER.length : i; };
   keys.sort((x, y) => rank(x) - rank(y) || (x < y ? -1 : x > y ? 1 : 0));
   const cleanup = op.tool === "drive_cleanup" && Array.isArray(shown.trash) && Array.isArray(shown.keeps) && shown.keeps.length === shown.trash.length;
-  const body = (k: string): string[] => (cleanup && k === "trash" ? renderCleanupList(shown.trash as string[], shown.keeps as string[], cut) : cleanup && k === "keeps" ? [] : renderField(k, shown[k], cut));
+  const body = (k: string): string[] => (cleanup && k === "trash" ? renderCleanupList(shown.trash as string[], shown.keeps as string[], (shown.sharedCopies as string[] | undefined) ?? [], cut) : cleanup && (k === "keeps" || k === "sharedCopies") ? [] : renderField(k, shown[k], cut));
   return [`${op.tool}: ${title} (${EFFECT_LABEL[op.effect]})`, ...keys.flatMap(body)].join("\n");
 }
 
@@ -208,7 +214,7 @@ export function dialogLines(text: string): number {
 
 /** Operations whose every item the user must be able to see before saying yes. */
 function mustShowEveryItem(op: Operation): boolean {
-  return op.effect !== "reversible" || op.tool === "drive_bulk_trash" || op.tool === "drive_cleanup" ||
+  return op.effect !== "reversible" || op.tool === "drive_bulk_trash" || op.tool === "drive_cleanup" || op.tool === "drive_restore" ||
     ["fileConflictStrategy", "folderConflictStrategy", "conflictStrategy"].some((k) => ["replace", "remove", "create-new-revision"].includes(op.fields[k] as string));
 }
 
@@ -250,9 +256,9 @@ export function allowLabel(op: Operation): string {
   }
 }
 
-/** What the client's dialog shows: every list is written out when every item must be seen. */
+/** What the client's dialog shows: when every item must be seen, every list is written out and no value is shortened. */
 export function approvalSummary(op: Operation): string {
-  return renderOperation(op, mustShowEveryItem(op) ? NO_CUT : DEFAULT_CUT);
+  return renderOperation(op, mustShowEveryItem(op) ? FULL : DEFAULT_CUT);
 }
 
 /** What the terminal record holds: when every item must be seen, no value is shortened either. */
@@ -310,16 +316,18 @@ const ALWAYS = new Set([
   "drive_auth_logout", "drive_delete", "drive_empty_trash", "drive_share_invite", "drive_share_revoke", "drive_share_set_url",
   "drive_share_remove_url", "drive_share_remove_all", "drive_share_leave", "drive_invitation_reject", "drive_invitation_accept",
   "photos_delete_album", "photos_remove_from_album",
+  // The CLI puts an item back where it was, and the trash listing does not say where: it may be a folder shared with others.
+  "drive_restore",
 ]);
 const BULK = new Set(["drive_bulk_move", "drive_bulk_trash", "drive_cleanup"]);
 // Outward when any path the operation reads from or ends up at (either side) is under /shared-with-me.
-const SHARED_DEST = new Set(["drive_copy", "drive_move", "drive_mkdir", "drive_rename", "drive_bulk_move", "drive_upload", "drive_write_file", "drive_trash", "drive_bulk_trash", "drive_restore"]);
+const SHARED_DEST = new Set(["drive_copy", "drive_move", "drive_mkdir", "drive_rename", "drive_bulk_move", "drive_upload", "drive_write_file", "drive_trash", "drive_bulk_trash"]);
 const PATH_ARGS = ["destinationPath", "destinationFolder", "remotePath", "path", "sourcePath", "sources", "paths"];
 
 export interface GateContext {
   /** Paths the operation ends up at (what resultingPaths yields; for upload / mkdir the target). */
   resultingPaths?: string[];
-  /** Paths the operation takes things from (move/copy/rename sources, items to trash or restore). Under /shared-with-me they gate the call just like a destination there. */
+  /** Paths the operation takes things from (move/copy/rename sources, items to trash). Under /shared-with-me they gate the call just like a destination there. */
   sourcePaths?: string[];
   /** drive_write_file: the target already exists, so the write overwrites. */
   overwritesExisting?: boolean;
@@ -408,6 +416,9 @@ export interface GateInit {
 }
 
 export const MAX_DECLINES_PER_MINUTE = 5;
+/** As long as a terminal approval can still be usable: 10 minutes to give it and 5 to use it (approvalStore defaults). */
+const FALLBACK_TTL_MS = 15 * 60_000;
+const MAX_FALLBACKS = 100;
 const WINDOW_MS = 60_000;
 /** An elicitation "cancel" or "error" faster than this cannot come from a human who was asked. */
 const HUMAN_MIN_MS = 1_000;
@@ -419,8 +430,8 @@ export class ApprovalGate {
   private readonly declinedAt: number[] = [];
   /** One dialog at a time: a second gated call while one is open is refused, never queued. */
   private promptOpen = false;
-  /** Operations that fell back to the terminal because a dialog was cancelled or failed; their next call looks in the store first. */
-  private readonly terminalFallback = new Set<string>();
+  /** Operations that fell back to the terminal because a dialog was cancelled or failed (hash -> expiry); their next call looks in the store first. */
+  private readonly terminalFallback = new Map<string, number>();
   private readonly now: () => number;
   private readonly timeoutMs: number;
   constructor(private readonly init: GateInit) {
@@ -474,7 +485,7 @@ export class ApprovalGate {
       // Cancelled, failed or timed out: nobody said no, so the terminal route is offered (it still needs a human at a terminal).
       const why = result === "cancel" ? "was closed without an answer" : "failed or timed out";
       const viaTerminal = this.requestInStore(op, hash, record, `The approval dialog ${why}.`, refuse);
-      if (viaTerminal) { this.terminalFallback.add(hash); return viaTerminal; }
+      if (viaTerminal) { this.rememberFallback(hash); return viaTerminal; }
       return result === "cancel"
         ? refuse("approval_declined", `The user did not approve ${op.tool}: the approval dialog was closed without an answer. Nothing was changed. ${NO_RETRY}`)
         : refuse("approval_unavailable", `${op.tool} was not run: the approval request to the user failed or timed out. Nothing was changed. ${NO_RETRY}`);
@@ -514,8 +525,21 @@ export class ApprovalGate {
     return refuse("approval_required", `${op.tool} needs the user's approval, but this client cannot ask them and no terminal approval is set up. Nothing was changed. Tell the user; do not retry. To knowingly allow operations the assistant confirms by itself, the user can set PROTON_DRIVE_APPROVAL=model and restart the server.`);
   }
 
+  private pruneFallbacks(): void {
+    const now = this.now();
+    for (const [hash, expiresAt] of this.terminalFallback) if (expiresAt <= now) this.terminalFallback.delete(hash);
+  }
+
+  private rememberFallback(hash: string): void {
+    this.pruneFallbacks();
+    this.terminalFallback.delete(hash); // re-inserted last: the first entry is always the oldest
+    this.terminalFallback.set(hash, this.now() + FALLBACK_TTL_MS);
+    if (this.terminalFallback.size > MAX_FALLBACKS) this.terminalFallback.delete(this.terminalFallback.keys().next().value!);
+  }
+
   /** What can settle a call before a dialog opens: an earlier terminal approval, a dialog already open, too many refusals. */
   private beforeDialog(op: Operation, hash: string, refuse: (c: "approval_unavailable", m: string) => ApprovalResult): ApprovalResult | undefined {
+    this.pruneFallbacks();
     if (this.terminalFallback.has(hash)) {
       // The dialog failed earlier and the user may have approved in a terminal since.
       try {
@@ -561,7 +585,7 @@ export class ApprovalGate {
     }
     // A dialog that never appeared costs the user nothing, so it does not count; one we had to kill may have been on screen.
     if (answer === "timeout") this.declinedAt.push(now);
-    this.terminalFallback.add(hash);
+    this.rememberFallback(hash);
     return undefined;
   }
 

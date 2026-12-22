@@ -133,9 +133,13 @@ async function fingerprintOf(drive: DriveService, deps: ContentDeps): Promise<st
   return fp;
 }
 
-/** undefined when the listing gives no size, time or hash: nothing to compare, so the file counts as changed. */
+/**
+ * Size, times and hash, plus the node and revision identity (a replacement can keep all of the former). undefined when the
+ * listing gives nothing to compare, so the file counts as changed.
+ */
 const sigOf = (n: WalkNode): string | undefined =>
-  n.size === undefined && !(n.mtime ?? n.uploadedAt) && !n.sha1 ? undefined : `${n.size ?? ""}|${n.mtime ?? n.uploadedAt ?? ""}|${(n.sha1 ?? "").toLowerCase()}`;
+  n.size === undefined && !(n.mtime ?? n.uploadedAt) && !n.sha1 && !n.revisionId ? undefined
+    : [n.size, n.mtime, (n.sha1 ?? "").toLowerCase(), n.uid, n.revisionId, n.uploadedAt].map((v) => v ?? "").join("|");
 
 export interface ContentIndexArgs { path?: string; action?: "update" | "status" | "clear"; maxFiles?: number; maxFileMB?: number; timeBudgetMs?: number }
 
@@ -333,6 +337,8 @@ async function updateIndex(drive: DriveService, o: ContentIndexArgs, deps: Conte
   await Promise.all(Array.from({ length: CONCURRENCY }, worker));
   if (signal?.aborted) throw new Error("cancelled");
 
+  // The session can change while files are read: what was read must not be saved as the earlier account's.
+  if ((await fingerprintOf(drive, deps)) !== fp) throw new ContentIndexError("The signed-in Proton account changed during the update, so nothing was saved.");
   data.removeDocs(stale);
   const remaining = todo.length - next + deferred;
   const finished = listingComplete && remaining === 0 && failed.length === 0 && !capReached && ocrSkipped === 0;

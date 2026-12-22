@@ -189,12 +189,11 @@ describe("list", () => {
     assert.equal(files[0].type, "folder");
   });
 
-  it("returns empty array when CLI returns null", async () => {
+  it("treats no output as a failed listing, never as an empty folder", async () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
     t.setResult(null);
-    const files = await drive.list("/my-files");
-    assert.deepEqual(files, []);
+    await assert.rejects(() => drive.list("/my-files"), { name: "DriveParseError" });
   });
 
   it("throws DriveParseError when CLI returns non-array", async () => {
@@ -271,17 +270,16 @@ describe("upload", () => {
     await drive.upload("/local/a.jpg", "/my-files", "skip", "skip", true);
     const withFlag = t.lastCall();
     assert.equal(withFlag[withFlag.length - 1], "--skip-thumbnails");
+    t.setResult({ transferredItems: 1, skippedItems: 0, failedItems: 0 });
     await drive.upload("/local/a.jpg", "/my-files");
     assert.equal(t.lastCall().includes("--skip-thumbnails"), false);
   });
 
-  it("returns zeros when result is null", async () => {
+  it("reports an unknown outcome, not zero counts, when there is no summary", async () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
     t.setResult(null);
-    const result = await drive.upload("/a", "/b");
-    assert.equal(result.uploaded, 0);
-    assert.equal(result.failed, 0);
+    await assert.rejects(() => drive.upload("/a", "/b"), /outcome is unknown/);
   });
 
   it("reports failed count in result using the real failedItems field", async () => {
@@ -310,7 +308,7 @@ describe("download", () => {
   it("passes custom file and folder conflict strategies", async () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
-    t.setResult({ transferredItems: 1 });
+    t.setResult({ transferredItems: 1, skippedItems: 0, failedItems: 0 });
     await drive.download("/my-files/report.pdf", "/tmp/report.pdf", "remove", "merge");
     const call = t.lastCall();
     assert.ok(call.includes("remove"));
@@ -366,7 +364,7 @@ describe("move", () => {
   it("uses move when only the parent changes (same name)", async () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
-    t.setResult(null);
+    t.setResult([{ uid: "n1", ok: true }]);
     await drive.move("/my-files/report.pdf", "/my-files/Archive/report.pdf");
     assert.deepEqual(t.calls, [
       ["filesystem", "move", "/my-files/report.pdf", "/my-files/Archive"],
@@ -376,13 +374,14 @@ describe("move", () => {
   it("moves then renames when both parent and name change", async () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
-    t.setResult(null);
+    // destination listing, source uid, move, identity at the intermediate path, rename, identity at the destination
+    t.queue([], [{ uid: "n1", name: { ok: true, value: "old.pdf" }, type: "file" }], [{ uid: "n1", ok: true }], [{ uid: "n1", name: { ok: true, value: "old.pdf" }, type: "file" }], null, [{ uid: "n1", name: { ok: true, value: "new.pdf" }, type: "file" }]);
     await drive.move("/my-files/old.pdf", "/my-files/Archive/new.pdf");
-    assert.deepEqual(t.calls, [
-      ["filesystem", "list", "/my-files/Archive"], // pre-check: destination name free?
+    assert.deepEqual(t.calls.filter((c) => c[1] !== "list"), [
       ["filesystem", "move", "/my-files/old.pdf", "/my-files/Archive"],
       ["filesystem", "rename", "/my-files/Archive/old.pdf", "new.pdf"],
     ]);
+    assert.equal(t.calls[0][2], "/my-files/Archive"); // pre-check: destination name free?
   });
 
   it("fails before touching anything when the destination name is already taken", async () => {
@@ -400,10 +399,10 @@ describe("move", () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
     // Confirmed live: moving M/f1.txt -> N/other.txt while N/f1.txt exists failed with a bogus collision.
-    t.queue([{ name: { ok: true, value: "old.pdf" }, type: "file" }]);
+    const taken = [{ uid: "other", name: { ok: true, value: "old.pdf" }, type: "file" }];
+    t.queue(taken, [{ uid: "n1", name: { ok: true, value: "old.pdf" }, type: "file" }], null, [{ uid: "n1", name: { ok: true, value: "new.pdf" }, type: "file" }], [{ uid: "n1", ok: true }], [{ uid: "n1", name: { ok: true, value: "new.pdf" }, type: "file" }]);
     await drive.move("/my-files/old.pdf", "/my-files/Archive/new.pdf");
-    assert.deepEqual(t.calls, [
-      ["filesystem", "list", "/my-files/Archive"],
+    assert.deepEqual(t.calls.filter((c) => c[1] !== "list"), [
       ["filesystem", "rename", "/my-files/old.pdf", "new.pdf"],
       ["filesystem", "move", "/my-files/new.pdf", "/my-files/Archive"],
     ]);
@@ -413,18 +412,22 @@ describe("move", () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
     t.queue(
-      [{ name: { ok: true, value: "old.pdf" }, type: "file" }],
+      [{ uid: "other", name: { ok: true, value: "old.pdf" }, type: "file" }],
+      [{ uid: "n1", name: { ok: true, value: "old.pdf" }, type: "file" }],
       null,
+      [{ uid: "n1", name: { ok: true, value: "new.pdf" }, type: "file" }],
       [{ uid: "n1", ok: false, error: { name: "InvalidRequirementsAPIError", code: 2000 } }],
+      [{ uid: "n1", name: { ok: true, value: "new.pdf" }, type: "file" }],
     );
     await assert.rejects(() => drive.move("/my-files/old.pdf", "/my-files/Archive/new.pdf"), /Move failed: .*InvalidRequirementsAPIError/);
-    assert.deepEqual(t.lastCall(), ["filesystem", "rename", "/my-files/new.pdf", "old.pdf"]);
+    // The last change is the rollback; what follows only looks up where the item is.
+    assert.deepEqual(t.calls.filter((c) => c[1] !== "list").at(-1), ["filesystem", "rename", "/my-files/new.pdf", "old.pdf"]);
   });
 
   it("splits paths on unescaped slashes only (items created by other clients can contain '/')", async () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
-    t.setResult(null);
+    t.setResult([{ uid: "n1", ok: true }]);
     await drive.move("/my-files/raw\\/slash", "/my-files/Archive/raw\\/slash");
     assert.deepEqual(t.calls, [["filesystem", "move", "/my-files/raw\\/slash", "/my-files/Archive"]]);
   });
@@ -446,7 +449,7 @@ describe("move", () => {
   it("allows a same-name cross-folder move even when that name contains an escaped slash", async () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
-    t.setResult(null);
+    t.setResult([{ uid: "n1", ok: true }]);
     await drive.move("/a/x\\/y", "/b/x\\/y");
     assert.deepEqual(t.calls, [["filesystem", "move", "/a/x\\/y", "/b"]]);
   });
@@ -462,12 +465,12 @@ describe("move", () => {
   it("throws and does NOT proceed to rename when the destination has a name collision — confirmed live: filesystem move exits 0 with [{ok:false,error:...}] on collision, which previously went undetected and renamed whatever unrelated item was already sitting at the computed path", async () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
-    t.queue(null /* destination listing */, [{ uid: "n1", ok: false, error: { name: "NodeWithSameNameExistsValidationError", code: 2500 } }]);
+    t.queue([] /* destination listing */, [{ uid: "n1", name: { ok: true, value: "old.pdf" }, type: "file" }], [{ uid: "n1", ok: false, error: { name: "NodeWithSameNameExistsValidationError", code: 2500 } }]);
     await assert.rejects(
       () => drive.move("/my-files/old.pdf", "/my-files/Archive/new.pdf"),
       /Move failed: NodeWithSameNameExistsValidationError/
     );
-    assert.equal(t.calls.length, 2, "listing + move only — must not proceed to the rename step after a failed move");
+    assert.equal(t.calls.length, 3, "two listings + move only — must not proceed to the rename step after a failed move");
   });
 });
 
@@ -495,7 +498,7 @@ describe("delete", () => {
   it("calls filesystem delete without --confirm (no such CLI flag)", async () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
-    t.queue([{ uid: "u1", name: "old.pdf", type: "file" }], null);
+    t.queue([{ uid: "u1", name: "old.pdf", type: "file" }], [{ uid: "n1", ok: true }]);
     await drive.delete("/trash/old.pdf");
     assert.deepEqual(t.lastCall(), ["filesystem", "delete", "/trash/old.pdf"]);
   });
@@ -785,7 +788,7 @@ describe("trash", () => {
   it("calls filesystem trash with path", async () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
-    t.setResult(null);
+    t.setResult([{ uid: "n1", ok: true }]);
     await drive.trash("/my-files/old.pdf");
     assert.deepEqual(t.lastCall(), ["filesystem", "trash", "/my-files/old.pdf"]);
   });
@@ -795,7 +798,7 @@ describe("restore", () => {
   it("calls filesystem restore with path", async () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
-    t.setResult(null);
+    t.setResult([{ uid: "n1", ok: true }]);
     await drive.restore("/my-files/old.pdf");
     assert.deepEqual(t.lastCall(), ["filesystem", "restore", "/my-files/old.pdf"]);
   });
@@ -935,7 +938,7 @@ describe("photoDownload", () => {
   it("passes remove conflict strategy", async () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
-    t.setResult({});
+    t.setResult({ transferredItems: 1, skippedItems: 0, failedItems: 0 });
     await drive.photoDownload(["/photos/a.jpg"], "/tmp/photos", "remove");
     assert.ok(t.lastCall().includes("remove"));
   });
@@ -956,7 +959,7 @@ describe("photoUpload", () => {
   it("passes rename conflict strategy", async () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
-    t.setResult({});
+    t.setResult({ transferredItems: 1, skippedItems: 0, failedItems: 0 });
     await drive.photoUpload(["/local/a.jpg"], "rename");
     assert.ok(t.lastCall().includes("rename"));
   });
@@ -1327,7 +1330,7 @@ describe("drive_delete confirmed gate", () => {
   it("proceeds when confirmed is true", async () => {
     const { DriveService } = await import("../dist/services/drive.js");
     const calls = [];
-    const runner = async (args) => { calls.push(args); return args[1] === "list" ? [{ uid: "u1", name: "test.txt", type: "file" }] : null; };
+    const runner = async (args) => { calls.push(args); return args[1] === "list" ? [{ uid: "u1", name: "test.txt", type: "file" }] : [{ uid: "u1", ok: true }]; };
     const drive = new DriveService(runner);
 
     await drive.delete("/trash/test.txt");

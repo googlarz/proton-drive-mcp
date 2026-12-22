@@ -43,7 +43,7 @@ export function redactArgs(tool: string, args: Record<string, unknown>, declared
     if (tool === "drive_write_file" && k === "content" && typeof v === "string") {
       out.content = "[redacted]";
       out.contentBytes = Buffer.byteLength(v);
-    } else if (tool === "drive_search_content" && k === "query" && typeof v === "string") {
+    } else if ((tool === "drive_search_content" || tool === "drive_search") && k === "query" && typeof v === "string") {
       // What the person looks for is as sensitive as the files: only its length is kept.
       out.query = "[redacted]";
       out.queryLength = v.length;

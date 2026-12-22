@@ -4,6 +4,8 @@ import { resolve, dirname, basename, join, relative, isAbsolute, sep, delimiter 
 
 import { resolveApprovalDir } from "./approvalStore.js";
 import { resolveUndoDir } from "./undoJournal.js";
+import { indexDir } from "../services/walkIndex.js";
+import { isLiveTempDir } from "./tempDirs.js";
 
 const HOME_DENY = [
   ".ssh",
@@ -13,6 +15,9 @@ const HOME_DENY = [
   ".docker",
   ".npmrc",
   ".netrc",
+  // git config can name commands git will run (hooks path, pager, fsmonitor).
+  ".gitconfig",
+  ".config/git",
   ".pgpass",
   ".config/gcloud",
   ".claude",
@@ -202,8 +207,9 @@ function assertNotWriteProtected(lexical: string, real: string, absPath: string,
       if (contains && (isInside(real, rf) || isInside(lexical, rf))) throw new Error(`the item would be written over a folder that holds the audit log, which cannot be written: ${absPath}`);
     }
   }
-  // The approvals folder holds the human's yes/no records and the undo journal what `drive_undo` puts back: no local write may
-  // reach either, equal it, or (for write targets) contain it.
+  // The approvals folder holds the human's yes/no records, the undo journal what `drive_undo` puts back, and the index folder the
+  // search indexes and the compiled OCR helper: no local write may
+  // reach any of them, equal it, or (for write targets) contain it.
   for (const [dir, label] of [[resolveApprovalDir(process.env), "approvals folder"], [resolveUndoDir(process.env), "undo journal folder"]] as const) {
     for (const a of new Set([realResolve(dir), resolve(dir)])) {
       if (isInside(a, real) || isInside(a, lexical)) throw new Error(`local path is the ${label} and cannot be written: ${absPath}`);
@@ -220,6 +226,15 @@ function assertNotWriteProtected(lexical: string, real: string, absPath: string,
     if (contains && ((isInside(real, syncReal) && !inSync) || (inSync && isDirectory(real) && hasVersionsDir(real)))) {
       throw new Error(`the item would be written over a folder that holds a .versions snapshot folder, which cannot be written: ${absPath}`);
     }
+  }
+  // The index folder (walk and content indexes, the compiled OCR helper) holds the two folders above by default. It may still be
+  // named as a download folder: what gets written into it is checked under its own name and refused here.
+  const index = indexDir();
+  for (const i of new Set([realResolve(index), resolve(index)])) {
+    for (const p of [real, lexical]) {
+      if (isInside(i, p) && fold(p) !== fold(i)) throw new Error(`local path is inside the index/cache folder and cannot be written: ${absPath}`);
+    }
+    if (contains && isDirectory(i) && (isInside(real, i) || isInside(lexical, i))) throw new Error(`the item would be written over a folder that holds the index/cache folder, which cannot be written: ${absPath}`);
   }
 }
 
@@ -262,6 +277,9 @@ export function assertLocalPathAllowed(absPath: string, opts: { scan?: boolean; 
   const lexical = resolve(absPath);
   const real = realResolve(lexical);
   if (!opts.scan) assertNotWriteProtected(lexical, real, absPath, opts.writeTarget === true);
+
+  // The server downloads into its own temp folder to hash or read a file; the user's folder rules do not concern it.
+  if (isLiveTempDir(absPath)) return;
 
   const roots = rootsEnv();
   if (roots.length > 0) {

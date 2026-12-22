@@ -564,13 +564,11 @@ describe("CLI output handling and error sanitization", () => {
       assert.match(r.text, /this is not json/);
     }));
 
-  it("empty stdout on drive_list yields an empty items array", () =>
+  it("empty stdout on drive_list is a failed listing, not an empty folder", () =>
     withServer("empty", {}, async (c) => {
       const r = await c.call("drive_list", { path: "/my-files" });
-      assert.equal(r.isError, false, r.text);
-      assert.deepEqual(r.data.items, []);
-      assert.equal(r.data.total, 0);
-      assert.equal(r.data.hasMore, false);
+      assert.equal(r.isError, true);
+      assert.match(r.text, /no output/);
     }));
 
   it("literal 'undefined' stdout is treated as null (share status of an unshared item)", () =>

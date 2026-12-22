@@ -241,7 +241,8 @@ export async function readDriveContent(drive: DriveService, args: ReadContentArg
   const truncated = s.end < s.total || capped;
   return {
     path, format, size, chars: s.total, offset, text: s.text, truncated,
-    ...(truncated ? { nextOffset: s.end } : {}),
+    // Only while there is more extracted text: a capped extraction has no next page (the note says why).
+    ...(s.end < s.total ? { nextOffset: s.end } : {}),
     ...(note ? { note } : {}),
     ...(ocr ? { ocr: true as const, engine: ocr.engine, pagesOcrd: ocr.pagesOcrd } : {}),
   };

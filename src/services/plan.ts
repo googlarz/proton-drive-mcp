@@ -14,7 +14,7 @@ export const MAX_LOCAL_ENTRIES = 50_000;
 const MTIME_TOLERANCE_MS = 2000; // Drive stores the claimed mtime; filesystems round differently
 
 export interface LocalFile { path: string; size: number; mtimeMs: number }
-export interface LocalScan { files: LocalFile[]; scanned: number; symlinksSkipped: number; unreadable: number; protectedSkipped: number; truncated: boolean }
+export interface LocalScan { files: LocalFile[]; scanned: number; symlinksSkipped: number; unreadable: number; protectedSkipped: number; truncated: boolean; /** What `unreadable` counts, relative to the root ("" = the root itself). */ unreadablePaths: string[] }
 
 export type Compare = "size-mtime" | "sha1";
 export type Direction = "up" | "down" | "both";
@@ -23,6 +23,8 @@ export interface SyncDiff {
   onlyLocal: SyncPlanItem[];
   onlyDrive: SyncPlanItem[];
   changed: SyncPlanItem[];
+  /** Could not be compared, or could not be shown to be missing locally. */
+  unverified: SyncPlanItem[];
   identicalCount: number;
 }
 
@@ -38,13 +40,14 @@ export function makeIgnore(patterns: string[]): (relPath: string) => boolean {
 
 /** Bounded, symlink-safe local scan: symlinks are counted, never followed. */
 export function scanLocal(root: string, ignore: (rel: string) => boolean, maxEntries = MAX_LOCAL_ENTRIES): LocalScan {
-  const out: LocalScan = { files: [], scanned: 0, symlinksSkipped: 0, unreadable: 0, protectedSkipped: 0, truncated: false };
+  const out: LocalScan = { files: [], scanned: 0, symlinksSkipped: 0, unreadable: 0, protectedSkipped: 0, truncated: false, unreadablePaths: [] };
+  const unreadable = (path: string) => { out.unreadable++; out.unreadablePaths.push(relative(root, path).split(sep).join("/")); };
   const stack = [root];
   while (stack.length) {
     const dir = stack.pop() as string;
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1)); }
-    catch { out.unreadable++; continue; }
+    catch { unreadable(dir); continue; }
     for (const e of entries) {
       const full = join(dir, e.name);
       const rel = relative(root, full).split(sep).join("/");
@@ -58,7 +61,7 @@ export function scanLocal(root: string, ignore: (rel: string) => boolean, maxEnt
       try {
         const st = statSync(full);
         out.files.push({ path: rel, size: st.size, mtimeMs: st.mtimeMs });
-      } catch { out.unreadable++; }
+      } catch { unreadable(full); }
     }
   }
   return out;
@@ -78,7 +81,7 @@ export function sha1File(path: string): Promise<string> {
 export async function diffTrees(
   local: LocalFile[],
   walk: WalkResult,
-  opts: { compare?: Compare; ignore?: (rel: string) => boolean; hashLocal?: (rel: string) => Promise<string> } = {},
+  opts: { compare?: Compare; ignore?: (rel: string) => boolean; hashLocal?: (rel: string) => Promise<string>; unreadable?: string[] } = {},
 ): Promise<SyncDiff> {
   const ignore = opts.ignore ?? (() => false);
   const prefix = walk.root === "/" ? "/" : walk.root + "/";
@@ -88,7 +91,7 @@ export async function diffTrees(
     const rel = n.path.slice(prefix.length);
     if (!ignore(rel)) remote.set(rel, n);
   }
-  const d: SyncDiff = { onlyLocal: [], onlyDrive: [], changed: [], identicalCount: 0 };
+  const d: SyncDiff = { onlyLocal: [], onlyDrive: [], changed: [], unverified: [], identicalCount: 0 };
   const seen = new Set<string>();
   for (const f of [...local].sort((a, b) => (a.path < b.path ? -1 : 1))) {
     const r = remote.get(f.path);
@@ -108,10 +111,13 @@ export async function diffTrees(
       continue;
     }
     if (mtimeDiffers) d.changed.push({ ...item, reason: "maybe changed (same size, mtime differs)", newer: f.mtimeMs > driveMs ? "local" : "drive" });
+    else if (typeof r.size !== "number") d.unverified.push({ ...item, reason: "Drive reports no size or matching hash" });
     else d.identicalCount++;
   }
   for (const [rel, n] of [...remote].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
-    if (!seen.has(rel)) d.onlyDrive.push({ path: rel, size: n.size });
+    if (seen.has(rel)) continue;
+    if (opts.unreadable?.some((u) => u === "" || rel === u || rel.startsWith(u + "/"))) d.unverified.push({ path: rel, driveSize: n.size, reason: "the local copy could not be read" });
+    else d.onlyDrive.push({ path: rel, size: n.size });
   }
   return d;
 }
@@ -140,42 +146,55 @@ export async function syncPlan(svc: DriveService, a: SyncPlanArgs, walk: typeof 
 
   const w = await walk(svc, driveRoot, { exclude: patterns.filter((p) => !/[*?/]/.test(p)), noDisk: true, budgetMs: 0 }); // a plan must come from a current, complete walk
   const scan = scanLocal(localRoot, ignore);
-  const diff = await diffTrees(scan.files, w, { compare, ignore, hashLocal: (rel) => sha1File(join(localRoot, ...rel.split("/"))) });
+  const diff = await diffTrees(scan.files, w, { compare, ignore, unreadable: scan.unreadablePaths, hashLocal: (rel) => sha1File(join(localRoot, ...rel.split("/"))) });
 
   const cap = <T,>(xs: T[]) => xs.slice(0, limit);
   const up = direction !== "down", down = direction !== "up";
   return {
     direction, compare,
-    counts: { onlyLocal: diff.onlyLocal.length, onlyDrive: diff.onlyDrive.length, changed: diff.changed.length, identical: diff.identicalCount },
+    counts: { onlyLocal: diff.onlyLocal.length, onlyDrive: diff.onlyDrive.length, changed: diff.changed.length, unverified: diff.unverified.length, identical: diff.identicalCount },
     bytes: {
       ...(up ? { upload: sum(diff.onlyLocal, (i) => i.size) + sum(diff.changed, (i) => i.size) } : {}),
       ...(down ? { download: sum(diff.onlyDrive, (i) => i.size) + sum(diff.changed, (i) => i.driveSize) } : {}),
     },
-    onlyLocal: cap(diff.onlyLocal), onlyDrive: cap(diff.onlyDrive), changed: cap(diff.changed),
-    listsTruncated: [diff.onlyLocal, diff.onlyDrive, diff.changed].some((l) => l.length > limit),
-    complete: w.complete && !scan.truncated,
+    onlyLocal: cap(diff.onlyLocal), onlyDrive: cap(diff.onlyDrive), changed: cap(diff.changed), unverified: cap(diff.unverified),
+    listsTruncated: [diff.onlyLocal, diff.onlyDrive, diff.changed, diff.unverified].some((l) => l.length > limit),
+    complete: w.complete && !scan.truncated && scan.unreadable === 0,
     driveWalkComplete: w.complete,
     ...staleFields(w),
     ...partialFields(w),
     skipped: cap(w.skipped),
     local: { scanned: scan.scanned, symlinksSkipped: scan.symlinksSkipped, unreadable: scan.unreadable, protectedSkipped: scan.protectedSkipped, truncated: scan.truncated, maxEntries: MAX_LOCAL_ENTRIES },
     note: "Plan only. onlyLocal = not on Drive, onlyDrive = not local; 'maybe changed' compares mtime (Drive claimed time) and can be a false positive." +
-      (w.complete ? "" : " Drive walk incomplete: onlyLocal may include files that exist on Drive."),
+      (w.complete ? "" : " Drive walk incomplete: onlyLocal may include files that exist on Drive.") +
+      (scan.unreadable ? " Parts of the local folder could not be read: the Drive files there are listed as unverified, not Drive-only." : ""),
   };
 }
 
 // ---- drive_bulk_move / drive_bulk_trash: stateless plan + problem detection ------
 
-/** folder path -> path tails (escaped names) of its children, or null when the folder does not exist. */
-export type Listing = Map<string, Set<string> | null>;
+/** folder path -> path tails (escaped names) of its children, with their uids when listed by loadListing; null when the folder does not exist. */
+export type Listing = Map<string, ReadonlySet<string> | ReadonlyMap<string, string | null> | null>;
 export interface BulkProblem { source?: string; problem: string }
 export interface BulkPlan { plan: { source: string; destination?: string }[]; problems: BulkProblem[] }
 
 const isUnder = (p: string, ancestor: string) => p === ancestor || p.startsWith(ancestor === "/" ? "/" : ancestor + "/");
 
-/** Folders whose listing the problem checks need. */
+/** A root cannot be replaced by another folder, so its identity needs no check. */
+const needsIdentity = (destination?: string): destination is string => !!destination && destination !== "/" && !ROOT_PATHS.has(destination);
+
+/** Folders whose listing the problem checks and planIdentity need. */
 export function foldersToList(sources: string[], destination?: string): string[] {
-  return [...new Set([...sources.map((s) => splitRemotePath(s).parent), ...(destination ? [destination] : [])])];
+  return [...new Set([...sources.map((s) => splitRemotePath(s).parent), ...(destination ? [destination] : []), ...(needsIdentity(destination) ? [splitRemotePath(destination).parent] : [])])];
+}
+
+/** The uids behind a plan: each source, then the destination folder. A path alone does not say which item it is. null = not known. */
+export function planIdentity(listing: Listing, sources: string[], destination?: string): (string | null)[] {
+  return [...sources, ...(needsIdentity(destination) ? [destination] : [])].map((p) => {
+    const { parent, name } = splitRemotePath(p);
+    const entries = listing.get(parent);
+    return entries instanceof Map ? entries.get(name) ?? null : null;
+  });
 }
 
 function sourceProblems(sources: string[], listing: Listing): BulkProblem[] {
@@ -233,7 +252,14 @@ export async function loadListing(svc: DriveService, folders: string[]): Promise
   for (let i = 0; i < folders.length; i += 4) {
     await Promise.all(folders.slice(i, i + 4).map(async (f) => {
       try {
-        listing.set(f, new Set((await svc.list(f)).map((e) => splitRemotePath(e.path).name)));
+        const entries = new Map<string, string | null>();
+        for (const e of await svc.list(f, { includeUid: true })) {
+          if (e.nameUnavailable) continue; // a placeholder path: a source spelled like it is "not found", never handed to the CLI
+          const { name } = splitRemotePath(e.path);
+          // Two items under one name: both uids, in a stable order, so replacing either one shows.
+          entries.set(name, [entries.get(name), e.uid].filter(Boolean).sort().join(" ") || null);
+        }
+        listing.set(f, entries);
       } catch (err) {
         if (!isNotFound(err)) throw err;
         listing.set(f, null);

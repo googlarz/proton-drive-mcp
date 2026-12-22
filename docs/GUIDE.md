@@ -34,7 +34,7 @@ Restart Claude Desktop afterwards.
 - File and folder names, sizes, dates and sharing status that the tools return are part of the conversation, so your model provider sees them.
 - Any file text you ask the assistant to read, and any search snippet it shows, is sent to your model provider too.
 - Your files stay encrypted in Proton Drive; the assistant only gets what a tool returns.
-- A checkup sends the model a score, counts, sizes and at most 3 example names for each kind of problem (the result says how many names it contains). If you ask for the details of one kind of problem, up to 200 names are sent. The full list of files a cleanup would move to the trash is shown to you by the server in its own question, not sent through the model.
+- A checkup sends the model a score, counts, sizes and at most 3 example names for each kind of problem (the result says how many names it contains). If you ask for the details of one kind of problem, up to 200 entries are sent; an entry for a duplicate names both the extra copy and the copy that is kept, so that is up to 400 names. A cleanup plan sends up to 10 sample lines (file and kept copy), so for a cleanup of 10 items or fewer the model sees the whole list. A longer list is shown in full only to you, in the server's own question.
 - Nothing new leaves your computer because of the checkup, cleanup or undo tools: no new network connection, no tracking.
 
 ## 3. Six prompts to paste
@@ -56,7 +56,7 @@ Content search is off by default. Add `"PROTON_DRIVE_CONTENT_INDEX": "1"` to the
 
 **Run a checkup.** Ask: "Give /my-files/Documents a checkup." You get a score from 0 to 100 and a short list: copies of the same file, empty folders, big old files, public links that never expire, things shared with other people, file names that look private (passport, tax, contract and similar) in shared places, and what is in the trash. The score is only a conversation starter. The "looks private" list is a guess from file names; no file is opened. If the answer says the scan is partial, ask again a minute later. On a big drive, point it at one folder.
 
-**Clean up.** If the checkup finds extra copies or empty folders, Claude can offer a cleanup. Writes must be enabled for this (section 5). Claude does not choose the files: the server builds the list itself and leaves out the copy it keeps, anything shared, and anything whose name is already in the trash. Then the server asks you a question of its own. It shows two lines for every file, for example:
+**Clean up.** If the checkup finds extra copies or empty folders, Claude can offer a cleanup. Writes must be enabled for this (section 5). Claude does not choose the files: the server builds the list itself and leaves out the copy it keeps, anything shared, and anything whose name is already in the trash. One exception: when the copies were checked byte by byte (`verify`), a shared copy can be on the list, and whoever it was shared with loses it. Then the server asks you a question of its own. It shows two lines for every file, plus a third line marked SHARED under a copy that is shared (or whose sharing cannot be checked), for example:
 
 ```
 - /my-files/Documents/Inbox/2024-03 (1).pdf

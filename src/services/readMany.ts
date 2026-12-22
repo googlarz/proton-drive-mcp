@@ -37,7 +37,8 @@ export async function driveReadMany(
       const s = sliceCodePoints(r.text, 0, room);
       used += s.end;
       const truncated = r.truncated || s.end < s.total;
-      results[i] = { path, ok: true, text: s.text, truncated, ...(truncated ? { nextOffset: s.end } : {}), ...(r.ocr ? { ocr: true as const } : {}) };
+      const more = s.end < s.total || r.nextOffset !== undefined;
+      results[i] = { path, ok: true, text: s.text, truncated, ...(more ? { nextOffset: s.end } : {}), ...(r.ocr ? { ocr: true as const } : {}) };
     } catch (e) {
       results[i] = { path, ok: false, error: oneLine(e instanceof Error ? e.message : String(e)) };
     }

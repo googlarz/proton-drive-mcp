@@ -329,7 +329,7 @@ proton-drive-cli read /my-files/notes.md --max-chars 5000   # text of a file, pa
 proton-drive-cli mkdir /my-files/NewFolder
 
 proton-drive-cli upload ~/Documents/report.pdf /my-files/Reports
-proton-drive-cli upload "$PWD/dist" /my-files/Releases --file-conflict replace --folder-conflict merge
+proton-drive-cli upload "$PWD/dist" /my-files/Releases --file-conflict replace --folder-conflict merge --confirm   # replace trashes the old files
 
 proton-drive-cli download /my-files/report.pdf ~/Downloads               # into a folder
 proton-drive-cli download /my-files/Reports ~/Downloads --file-conflict rename --folder-conflict merge
@@ -339,7 +339,7 @@ proton-drive-cli move /my-files/old-name.pdf /my-files/new-name.pdf
 proton-drive-cli copy /my-files/report.pdf /my-files/Archive
 proton-drive-cli delete /trash/obsolete-draft.pdf --confirm   # only works on items already in trash
 
-# Machine-readable output (pipe-friendly)
+# Machine-readable output (pipe-friendly). A transfer with failed items exits 1.
 proton-drive-cli list /my-files --json | jq '.[].name'
 ```
 
@@ -363,7 +363,7 @@ proton-drive-cli share remove-url /my-files/Reports
 ```bash
 proton-drive-cli trash /my-files/old-draft.pdf        # move to trash
 proton-drive-cli trash list                            # see what's in trash
-proton-drive-cli restore /my-files/old-draft.pdf       # restore from trash
+proton-drive-cli restore /trash/old-draft.pdf          # restore from trash (the name as listed there)
 proton-drive-cli trash empty --confirm                  # permanently delete all trashed items
 ```
 
@@ -401,7 +401,7 @@ proton-drive-cli index clear                                                    
 - With `PROTON_DRIVE_INDEX=1`, results may come from a saved index (`stale: true` = served from the saved index, not a walk made now) while a refresh runs; repeat the call or pass `refresh: true` for a fresh read. On a huge drive `drive_refresh_index` refreshes the index in resumable slices. Off by default, see [Persistent index](#persistent-index-opt-in).
 - Read-only tools (`drive_search`, `drive_tree`, `drive_usage`, `drive_find_duplicates`, `drive_checkup`, `drive_sharing_audit`, `drive_share_expiry_report`, `drive_recent_changes`, `drive_sync_plan`) change nothing. `drive_bulk_move` and `drive_bulk_trash` are two-step: call without `confirmed` for the plan, then with `confirmed: true` to apply; applying still needs your approval of the exact list. Bulk trash is reversible with `drive_restore`.
 - Duplicate detection uses the sha1 the uploader claimed, which is unverified. `verify: true` downloads the candidates and hashes them.
-- The sharing audit flags an invitee as external when the address is outside Proton domains, so Proton users on a custom domain are over-flagged.
+- The sharing audit flags an invitee as external when the address is outside Proton domains, so Proton users on a custom domain are over-flagged. In `drive_checkup`, an outside-access item whose sharing was not looked up (skipped, over the 100-item cap, or the lookup failed) has `external: "unknown"`, not `false`.
 - Sizes are sums of file sizes, not your account quota.
 - `drive_usage` trash stats always make one uncached `/trash` listing (~2.5 s), even when the walk is cached.
 
@@ -554,7 +554,7 @@ The server offers five MCP prompts (also declared in the MCPB manifest): `organi
 | `drive_share_set_url` | Create/replace a public share link ⚠️ (`set-url` replaces all link settings; if the path already has a link with a password and/or expiration that the call omits, it is refused before any change unless `resetSettings: true`; an omitted `role` keeps the existing link's role (a new link is `viewer`) and the approval shows old and new settings; expiry max ~90 days) | `path`, `role?` (viewer/editor), `password?`, `expiration?`, `resetSettings?` |
 | `drive_share_remove_url` | Remove the public share link ⚠️ | `path` |
 | `drive_trash` | Move to trash | `path` |
-| `drive_sync_plan` | Read-only diff of a local folder vs a Drive folder (nothing transferred) | `localPath`, `drivePath`, `direction?` (up/down/both), `ignore?`, `compare?` (size-mtime/sha1), `limit?` |
+| `drive_sync_plan` | Read-only diff of a local folder vs a Drive folder (nothing transferred). `unverified` lists files that could not be compared or shown to be missing locally; `complete` is false when part of the local folder could not be read | `localPath`, `drivePath`, `direction?` (up/down/both), `ignore?`, `compare?` (size-mtime/sha1), `limit?` |
 | `drive_bulk_move` | Move up to 200 items into an existing folder; without `confirmed` returns the plan and problems only | `sources`, `destinationFolder`, `confirmed?` (plan/apply switch: `true` applies, after you approve the list) |
 | `drive_bulk_trash` | Trash up to 200 items (recoverable); without `confirmed` returns the plan and problems only | `paths`, `confirmed?` (plan/apply switch: `true` applies, after you approve the list) |
 | `drive_cleanup` | Trash the redundant copies of exact duplicates and empty folders under a path; the server builds the list from a fresh scan and shows it to you; without `confirmed` returns the plan only | `path`, `fixes`, `verify?`, `confirmed?` (plan/apply switch) |
@@ -567,7 +567,7 @@ The server offers five MCP prompts (also declared in the MCPB manifest): `organi
 | `drive_invitation_accept` | Accept a pending invitation ⚠️ (needs your approval: it opens a folder someone else controls) | `uid` (from `drive_list_invitations`) |
 | `drive_invitation_reject` | Reject a pending invitation ⚠️ | `uid` (from `drive_list_invitations`) |
 | `drive_share_leave` | Leave a shared folder shared with you ⚠️ | `path` |
-| `photos_list_albums` | List all Proton Photos albums | — |
+| `photos_list_albums` | List all Proton Photos albums (`photoCount` is absent when the CLI does not report it) | — |
 | `photos_create_album` | Create a new empty album | `name` |
 | `photos_update_album` | Rename an album or change its cover photo | `albumPath`, `name?`, `coverPhotoUid?` |
 | `photos_delete_album` | Delete an album ⚠️ | `albumPath`, `force?`, `save?` |
@@ -621,9 +621,9 @@ Left out of `core` (use `full`): permanent deletion (`drive_delete`, `drive_empt
 
 Since 1.11.0 a destructive or outward-facing operation runs only after a person says yes to that exact operation. The server asks, not the assistant. The assistant's own `confirmed: true` is no longer an authorisation.
 
-**What needs approval** (default mode, `human`): `drive_auth_logout`, `drive_delete`, `drive_empty_trash`, `drive_share_invite`, `drive_share_revoke`, `drive_share_set_url`, `drive_share_remove_url`, `drive_share_remove_all`, `drive_share_leave`, `drive_invitation_accept`, `drive_invitation_reject`, `photos_delete_album`, `photos_remove_from_album`, applying `drive_bulk_move`, `drive_bulk_trash` or `drive_cleanup`, applying `drive_undo` (always, also for a plain restore: undoing an old move can put files back into a shared folder), `drive_upload` with a `replace` or `create-new-revision` strategy (existing content is overwritten), `drive_download` / `photos_download` with a `remove` strategy, and `drive_write_file` over an existing file. Also gated: `drive_copy`, `drive_move`, `drive_mkdir`, `drive_rename`, `drive_upload`, `drive_write_file`, `drive_trash` and `drive_restore` when a path they read from or write to is under `/shared-with-me`, because that puts your data into, or changes, a folder someone else controls.
+**What needs approval** (default mode, `human`): `drive_auth_logout`, `drive_delete`, `drive_empty_trash`, `drive_share_invite`, `drive_share_revoke`, `drive_share_set_url`, `drive_share_remove_url`, `drive_share_remove_all`, `drive_share_leave`, `drive_invitation_accept`, `drive_invitation_reject`, `photos_delete_album`, `photos_remove_from_album`, `drive_restore` (always: the item goes back to where it was, the trash listing does not say where that is, and it may be a folder shared with others), applying `drive_bulk_move`, `drive_bulk_trash` or `drive_cleanup`, applying `drive_undo` (always, also for a plain restore: undoing an old move can put files back into a shared folder), `drive_upload` with a `replace` or `create-new-revision` strategy (existing content is overwritten), `drive_download` / `photos_download` with a `remove` strategy, and `drive_write_file` over an existing file. Also gated: `drive_copy`, `drive_move`, `drive_mkdir`, `drive_rename`, `drive_upload`, `drive_write_file` and `drive_trash` when a path they read from or write to is under `/shared-with-me`, because that puts your data into, or changes, a folder someone else controls.
 
-**What does not** (reversible changes inside your own `/my-files`): a single `drive_trash`, `drive_restore`, `drive_move` / `drive_rename` / `drive_copy` / `drive_mkdir` inside `/my-files`, an upload that overwrites nothing, album create / update / add, `photos_upload`, and `drive_write_file` to a new file. A loop of single `drive_trash` calls is therefore not stopped in the default mode; use `strict` (below) if that matters to you.
+**What does not** (reversible changes inside your own `/my-files`): a single `drive_trash`, `drive_move` / `drive_rename` / `drive_copy` / `drive_mkdir` inside `/my-files`, an upload that overwrites nothing, album create / update / add, `photos_upload`, and `drive_write_file` to a new file. A loop of single `drive_trash` calls is therefore not stopped in the default mode; use `strict` (below) if that matters to you.
 
 **Three ways you approve**, tried in this order. Claude Desktop showed no client dialog in the author's use, and the macOS dialog (route 2) has not yet been verified on screen.
 
@@ -635,9 +635,9 @@ Since 1.11.0 a destructive or outward-facing operation runs only after a person 
 
 ```
 drive_share_invite: invite a person to a file or folder (affects other people or is visible outside your Drive)
-path: /my-files/Taxes/2025
 email: someone@example.org
 role: editor
+path: /my-files/Taxes/2025
 message: none
 ```
 
@@ -648,7 +648,7 @@ Passwords and message texts are never shown, only whether a password is set and 
 | Value | Behaviour |
 |---|---|
 | unset or `human` | The gated set above needs a human yes. |
-| `strict` | Every tool that changes Drive or the account needs a human yes, including single trash, restore, moves and uploads, and `drive_write_file` to a new file. |
+| `strict` | Every tool that changes Drive or the account needs a human yes, including single trash, moves and uploads, and `drive_write_file` to a new file. |
 | `model` | The 1.10.1 behaviour: `confirmed: true` from the assistant is enough (but if you decline a question the server did ask, that is final and the tool asks you again). Only for people who knowingly want that, for example scheduled jobs with nobody present. A warning is written to stderr at startup. |
 | anything else | Treated as `strict`, with a warning. |
 

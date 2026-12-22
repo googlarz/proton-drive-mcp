@@ -105,6 +105,7 @@ describe("mkdir()", () => {
 describe("copy()", () => {
   it("passes --name for a copy under a new name", async () => {
     const t = makeRunner();
+    t.queue([{ uid: "n", ok: true }]);
     await new DriveService(t.runner).copy("/my-files/a.txt", "/my-files", "a copy.txt");
     assert.deepEqual(t.calls[0], ["filesystem", "copy", "--name", "a copy.txt", "/my-files/a.txt", "/my-files"]);
   });

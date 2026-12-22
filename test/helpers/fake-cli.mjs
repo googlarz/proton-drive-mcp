@@ -28,9 +28,10 @@
 //   FAKE_LOCKED_TIMES locked-then-json: how many calls fail with "database is locked" (default 2)
 //   FAKE_TRANSIENT_KIND   transient-then-json: ratelimit | timeout | reset | retryafter | notfound (counter via FAKE_COUNTER)
 //   FAKE_TRANSIENT_TIMES  transient-then-json: how many calls fail first (default 1)
-//   FAKE_STDOUT       payload printed in json / ansi-prefixed-json mode (default "[]"; json mode then lists one item in /trash)
+//   FAKE_STDOUT       payload printed in json / ansi-prefixed-json mode (default: see defaultReply(); json mode then lists one item in /trash)
 //   FAKE_TRASH_NAMES  json mode: comma list of file names `filesystem list /trash` shows (a permanent delete needs its item listed)
 //   FAKE_SLEEP_MS     delay before answering in json mode
+//   FAKE_UPLOAD_SLEEP_MS  json mode: delay for `filesystem upload` alone
 //   FAKE_PIDFILE      hang mode appends {role,pid,argv0} lines (child + grandchild); both exit once its folder is removed
 //   FAKE_CLI_VERSION  version text override for `version` (default: CLI 0.8.0 / SDK 0.21.0 text; set verbatim, e.g. "garbage")
 //   FAKE_HANG_VERSION 1 = `version` obeys FAKE_MODE (hang); otherwise it always prints version text
@@ -70,11 +71,28 @@ if (isVersion && !brokenVersion && process.env.FAKE_HANG_VERSION !== "1") {
   process.exit(0);
 }
 
-const payload = process.env.FAKE_STDOUT ?? "[]";
+// What the real CLI answers to a change (one {uid, ok} per item; a summary for transfers). "[]" for everything else.
+function defaultReply() {
+  const [group, sub, ...rest] = argv.filter((a) => a !== "--json");
+  if ((sub === "upload" || sub === "download") && (group === "filesystem" || group === "photo")) {
+    return JSON.stringify({ transferredItems: 1, transferredBytes: 1, skippedItems: 0, failedItems: 0 });
+  }
+  if (group !== "filesystem" || !["trash", "restore", "delete", "move", "copy"].includes(sub)) return "[]";
+  const count = sub === "copy" ? 1 : sub === "move" ? rest.length - 1 : rest.length;
+  return JSON.stringify(Array.from({ length: count }, (_, i) => ({ uid: `n${i + 1}`, ok: true })));
+}
+
+// A FAKE_STDOUT that is a node listing is meant for the lookups: a change still gets its own answer.
+function isListing(text) {
+  try { const v = JSON.parse(text); return Array.isArray(v) && v.some((e) => e?.name !== undefined && e.ok === undefined); } catch { return false; }
+}
+const scripted = process.env.FAKE_STDOUT;
+const payload = scripted === undefined || (defaultReply() !== "[]" && isListing(scripted)) ? defaultReply() : scripted;
 
 switch (brokenVersion === "hang" ? "hang" : mode) {
   case "json": {
-    const ms = Number(process.env.FAKE_SLEEP_MS ?? 0);
+    const upload = argv[0] === "filesystem" && argv[1] === "upload";
+    const ms = Number((upload ? process.env.FAKE_UPLOAD_SLEEP_MS : undefined) ?? process.env.FAKE_SLEEP_MS ?? 0);
     // Without FAKE_STDOUT the trash holds one item: an empty one is never asked about or emptied.
     const trashed = process.env.FAKE_TRASH_NAMES ?? (process.env.FAKE_STDOUT === undefined ? "old.txt" : undefined);
     const reply = trashed && argv[0] === "filesystem" && argv[1] === "list" && argv[2] === "/trash"
@@ -192,7 +210,7 @@ switch (brokenVersion === "hang" ? "hang" : mode) {
         process.exit(0);
       }, ms);
     } else {
-      process.stdout.write("[]\n");
+      process.stdout.write(defaultReply() + "\n");
       process.exit(0);
     }
     break;
@@ -206,7 +224,7 @@ switch (brokenVersion === "hang" ? "hang" : mode) {
       process.stderr.write("boom\n");
       process.exit(1);
     } else {
-      process.stdout.write("[]\n");
+      process.stdout.write(defaultReply() + "\n");
     }
     process.exit(0);
     break;

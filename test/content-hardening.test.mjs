@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { readDriveContent, docxXmlToText } from "../dist/services/content.js";
 import { callContext } from "../dist/utils/subprocess.js";
 import { sweepStaleTempDirs } from "../dist/utils/tempSweep.js";
+import { registerTempDir, unregisterTempDir } from "../dist/utils/tempDirs.js";
 import { parseCliMajorMinor, cliCompatWarning } from "../dist/utils/cliVersion.js";
 import { loadOptional, makePdf, skipUnlessOptional } from "./helpers/optional-deps.mjs";
 
@@ -153,12 +154,12 @@ describe("stale temp-dir sweep", () => {
   it("removes only old pdmcp-read-/pdmcp-dup- real directories of this uid", async () => {
     const root = mkdtempSync(join(tmpdir(), "sweep-test-"));
     try {
-      const old = (n) => { const d = join(root, n); mkdirSync(d); writeFileSync(join(d, "f"), "x"); const t = new Date(Date.now() - 2 * 3600_000); utimesSync(d, t, t); return d; };
-      const oldRead = old("pdmcp-read-aaa"), oldDup = old("pdmcp-dup-bbb"), other = old("something-else"), oldFile = join(root, "pdmcp-read-file");
+      const old = (n) => { const d = join(root, n); mkdirSync(d); writeFileSync(join(d, "f"), "x"); const t = new Date(Date.now() - 2 * 3600_000); utimesSync(d, t, t); registerTempDir(d); return d; };
+      const oldRead = old("pdmcp-read-aaaaaa"), oldDup = old("pdmcp-dup-bbbbbb"), other = old("something-else"), oldFile = join(root, "pdmcp-read-file01");
       writeFileSync(oldFile, "x"); utimesSync(oldFile, new Date(0), new Date(0));
-      const fresh = join(root, "pdmcp-read-new"); mkdirSync(fresh);
+      const fresh = join(root, "pdmcp-read-newone"); mkdirSync(fresh); registerTempDir(fresh);
       const target = join(root, "target"); mkdirSync(target); writeFileSync(join(target, "keep"), "x");
-      symlinkSync(target, join(root, "pdmcp-read-link"));
+      symlinkSync(target, join(root, "pdmcp-read-link01")); registerTempDir(join(root, "pdmcp-read-link01"));
       await sweepStaleTempDirs(root);
       assert.equal(existsSync(oldRead), false);
       assert.equal(existsSync(oldDup), false);
@@ -166,7 +167,8 @@ describe("stale temp-dir sweep", () => {
       assert.equal(existsSync(oldFile), true, "plain files are not touched");
       assert.equal(existsSync(fresh), true);
       assert.equal(existsSync(join(target, "keep")), true, "symlink target untouched");
-      assert.ok(readdirSync(root).includes("pdmcp-read-link"));
+      assert.ok(readdirSync(root).includes("pdmcp-read-link01"));
+      for (const d of [oldRead, oldDup, other, fresh, join(root, "pdmcp-read-link01")]) unregisterTempDir(d);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });

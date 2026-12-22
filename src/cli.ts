@@ -21,9 +21,9 @@ import { DriveCliError, DriveCliNotFoundError, DriveNotAuthenticatedError, Drive
 import { checkCliAvailable, cliLaunchError } from "./utils/subprocess.js";
 import { runDoctor, formatDoctor } from "./utils/doctor.js";
 import { runInit } from "./utils/init.js";
-import { buildEntry, defaultConfigPath, isDirectory, resolveDriveCli, writeEntry, SERVER_KEY } from "./utils/claudeConfig.js";
+import { buildEntry, defaultConfigPath, isDirectory, planPinnedEntry, resolveDriveCli, writeEntry, SERVER_KEY } from "./utils/claudeConfig.js";
 import { syncPlan, planBulkMove, planBulkTrash, loadListing, foldersToList, type Direction, type Compare } from "./services/plan.js";
-import { invalidatePath } from "./services/walk.js";
+import { invalidatePaths } from "./services/walk.js";
 import { indexStatus, deleteIndex } from "./services/walkIndex.js";
 import { deleteChangeSnapshots } from "./services/changes.js";
 import { clearContentIndex } from "./services/contentIndex.js";
@@ -270,6 +270,22 @@ function print(data: unknown) {
   console.log(jsonMode ? JSON.stringify(data) : JSON.stringify(data, null, 2));
 }
 
+/** A successful change: the sentence, or one JSON object with --json. */
+function done(message: string) {
+  console.log(jsonMode ? JSON.stringify({ ok: true, message }) : message);
+}
+
+/** A change the CLI did not confirm: says so, and claims no success. */
+function unverified(message: string) {
+  console.log(jsonMode ? JSON.stringify({ outcomeUnverified: true, message }) : message);
+}
+
+/** Prints a transfer summary; any failed item makes the exit status 1, so scripts do not read it as a full success. */
+function printTransfer(summary: { failed?: number; failedItems?: number; outcomeUnverified?: true }) {
+  print(summary);
+  if ((summary.failed ?? summary.failedItems ?? 0) > 0) process.exitCode = 1;
+}
+
 export interface ApproveIO {
   stdin: NodeJS.ReadableStream;
   stdout: { write(s: string): unknown };
@@ -418,6 +434,7 @@ export async function undoCommand(
     else {
       io.stdout.write(`Undone ${result.undone} item(s)${result.alreadyInPlace ? `, ${result.alreadyInPlace} already in place` : ""}; batch ${result.id} is now ${result.status}.\n`);
       for (const f of result.failed) io.stdout.write(`  not restored: ${f.path}: ${f.reason}\n`);
+      for (const f of result.unknown) io.stdout.write(`  unknown: ${f.path}: ${f.reason}\n`);
     }
     return result.status === "undone" ? 0 : 1;
   } catch (e) {
@@ -439,14 +456,21 @@ function setupClaudeDesktop() {
     console.error(`Error: --sync-path ${syncPath} is not an existing directory.`);
     process.exit(1);
   }
-  const entry = buildEntry(cliPath, syncPath);
-  const shown = JSON.stringify({ mcpServers: { [SERVER_KEY]: entry } }, null, 2);
+  const fresh = buildEntry(cliPath, syncPath);
+  const plan = planPinnedEntry(configPath, fresh);
+  // Only the values this command sets are printed: an existing entry's env can hold private values.
+  const shown = JSON.stringify({ mcpServers: { [SERVER_KEY]: fresh } }, null, 2);
+  const kept = [
+    plan.preservedEnvKeys.length ? `env ${plan.preservedEnvKeys.join(", ")}` : "",
+    plan.preservedFields.length ? `field(s) ${plan.preservedFields.join(", ")}` : "",
+  ].filter(Boolean).join("; ");
+  const keptLine = kept ? `\nKept from the existing entry (values not shown): ${kept}.` : "";
   if (!args.includes("--write")) {
-    console.log(`Dry run: nothing changed. Would set this entry in ${configPath}:\n${shown}\nRe-run with --write to apply.`);
+    console.log(`Dry run: nothing changed. Would set this in ${configPath}:\n${shown}${keptLine}\nRe-run with --write to apply.`);
     return;
   }
-  const backup = writeEntry(configPath, entry);
-  console.log(`Wrote ${SERVER_KEY} to ${configPath}${backup ? ` (backup: ${backup})` : ""}.\n${shown}\nFully quit and restart Claude Desktop for the change to take effect.`);
+  const backup = writeEntry(configPath, plan.entry);
+  console.log(`Wrote ${SERVER_KEY} to ${configPath}${backup ? ` (backup: ${backup})` : ""}.\n${shown}${keptLine}\nFully quit and restart Claude Desktop for the change to take effect.`);
 }
 
 async function run() {
@@ -532,7 +556,7 @@ async function run() {
         print(await drive.authStatus());
       } else if (sub === "logout") {
         await drive.authLogout();
-        console.log("Logged out.");
+        done("Logged out.");
       } else {
         console.error(`Unknown auth subcommand: ${sub}`);
         process.exit(1);
@@ -593,7 +617,7 @@ async function run() {
         console.error("Strategy 'replace' trashes the existing remote item.\nPass --confirm to proceed.");
         process.exit(1);
       }
-      print(await drive.upload(
+      printTransfer(await drive.upload(
         local, remote,
         fileConflictRaw as FileConflictStrategy,
         folderConflictRaw as FolderConflictStrategy,
@@ -623,7 +647,7 @@ async function run() {
         console.error("Strategy 'remove' deletes the existing LOCAL file or folder before downloading.\nPass --confirm to proceed.");
         process.exit(1);
       }
-      print(await drive.download(
+      printTransfer(await drive.download(
         remote, local,
         fileConflictRaw as FileDownloadConflictStrategy,
         folderConflictRaw as FolderDownloadConflictStrategy
@@ -638,7 +662,7 @@ async function run() {
       try { newName = validateName(rawNewName); }
       catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); return; }
       await drive.rename(renamePath, newName);
-      console.log(`Renamed: ${renamePath} → ${newName}`);
+      done(`Renamed: ${renamePath} → ${newName}`);
       break;
     }
 
@@ -646,13 +670,13 @@ async function run() {
       const src = requirePath(sub, "move <src> <dst>");
       const dst = requirePath(rest[0], "move <src> <dst>");
       await drive.move(src, dst);
-      console.log("Moved.");
+      done("Moved.");
       break;
     }
 
     case "mkdir":
       await drive.mkdir(requirePath(sub, "mkdir <path>"));
-      console.log("Folder created.");
+      done("Folder created.");
       break;
 
     case "delete": {
@@ -665,8 +689,8 @@ async function run() {
         console.error(`This permanently deletes an item already in trash: ${delLabel}\nPass --confirm to proceed.`);
         process.exit(1);
       }
-      await drive.delete(delPath, delUid);
-      console.log(`Deleted: ${delLabel}`);
+      if (await drive.delete(delPath, delUid)) done(`Deleted: ${delLabel}`);
+      else unverified(`Delete of ${delLabel} was sent, but the CLI did not confirm it: the outcome is unverified. Check list-trash before relying on it or retrying.`);
       break;
     }
 
@@ -690,14 +714,14 @@ async function run() {
         const rawMessage = getFlag("--message");
         const message = rawMessage !== undefined ? validateMessage(rawMessage) : undefined;
         await drive.shareInvite(invitePath, inviteEmail, role as "viewer" | "editor" | "admin", message);
-        console.log(`Invited ${inviteEmail} as ${role}.`);
+        done(`Invited ${inviteEmail} as ${role}.`);
       } else if (sub === "revoke") {
         const [rawPath, rawEmail] = rest;
         if (!rawPath || !rawEmail) { console.error("Usage: share revoke <path> <email>"); process.exit(1); }
         const revokePath = requirePath(rawPath, "share revoke <path> <email>");
         const revokeEmail = requireEmail(rawEmail);
         await drive.shareRevoke(revokePath, revokeEmail);
-        console.log(`Revoked access for ${revokeEmail}.`);
+        done(`Revoked access for ${revokeEmail}.`);
       } else if (sub === "remove-all") {
         const removeAllPath = requirePath(rest[0], "share remove-all <path> --confirm");
         if (!args.includes("--confirm")) {
@@ -705,7 +729,7 @@ async function run() {
           process.exit(1);
         }
         const removeAll = await drive.shareRemoveAll(removeAllPath);
-        console.log((removeAll.removed === 0
+        done((removeAll.removed === 0
           ? `Nothing to remove: ${removeAllPath} has no members or pending invitations.`
           : `Removed all members and invitations (${removeAll.removed}) from: ${removeAllPath}`) +
           (removeAll.publicLink ? " A public link is still active — remove it with: share remove-url <path>" : ""));
@@ -745,11 +769,11 @@ async function run() {
       } else if (sub === "remove-url") {
         const removeUrlPath = requirePath(rest[0], "share remove-url <path>");
         await drive.shareRemoveUrl(removeUrlPath);
-        console.log(`Public link removed: ${removeUrlPath}`);
+        done(`Public link removed: ${removeUrlPath}`);
       } else if (sub === "leave") {
         const leavePath = requirePath(rest[0], "share leave <path>");
         await drive.shareLeave(leavePath);
-        console.log(`Left shared folder: ${leavePath}`);
+        done(`Left shared folder: ${leavePath}`);
       } else {
         console.error(`Unknown share subcommand: ${sub}`);
         process.exit(1);
@@ -797,12 +821,12 @@ async function run() {
           process.exit(1);
         }
         await drive.emptyTrash();
-        console.log("Trash emptied.");
+        done("Trash emptied.");
       } else if (sub === "list" || sub === "ls") {
         print(await drive.listTrash());
       } else if (sub) {
         await drive.trash(requirePath(sub, "trash <path>"));
-        console.log("Moved to trash.");
+        done("Moved to trash.");
       } else {
         console.error("Usage: trash <path> | trash list | trash empty");
         process.exit(1);
@@ -831,8 +855,8 @@ async function run() {
         console.error("Plan only. Pass --confirm to apply.");
         break;
       }
-      try { await drive.bulkMove(srcs, dst); } finally { invalidatePath(dst); srcs.forEach(invalidatePath); }
-      console.log(`Moved ${srcs.length} item(s) to ${dst}.`);
+      try { await drive.bulkMove(srcs, dst); } finally { invalidatePaths([dst, ...srcs]); }
+      done(`Moved ${srcs.length} item(s) to ${dst}.`);
       break;
     }
 
@@ -845,8 +869,8 @@ async function run() {
         console.error("Plan only. Pass --confirm to apply.");
         break;
       }
-      try { await drive.bulkTrash(paths); } finally { paths.forEach(invalidatePath); }
-      console.log(`Moved ${paths.length} item(s) to trash.`);
+      await drive.bulkTrash(paths); // invalidates its own paths
+      done(`Moved ${paths.length} item(s) to trash.`);
       break;
     }
 
@@ -854,7 +878,7 @@ async function run() {
       const restoreUid = getFlag("--uid");
       const restorePath = restoreUid && !sub ? undefined : requirePath(sub, "restore <path>|--uid <uid>");
       await drive.restore(restorePath, restoreUid);
-      console.log("Restored.");
+      done("Restored.");
       break;
     }
 
@@ -866,7 +890,7 @@ async function run() {
       try { copyName = rawCopyName !== undefined ? validateName(rawCopyName) : undefined; }
       catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); return; }
       await drive.copy(copySrc, copyDst, copyName);
-      console.log(`Copied: ${copySrc} → ${copyDst}${copyName ? ` as '${copyName}'` : ""}`);
+      done(`Copied: ${copySrc} → ${copyDst}${copyName ? ` as '${copyName}'` : ""}`);
       break;
     }
 
@@ -880,7 +904,7 @@ async function run() {
         try { acceptUid = validateFlagValue(rawAcceptUid, "uid"); }
         catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); return; }
         await drive.invitationAccept(acceptUid);
-        console.log("Invitation accepted.");
+        done("Invitation accepted.");
       } else if (sub === "reject") {
         const rawRejectUid = rest[0];
         if (!rawRejectUid) { console.error("Usage: invitation reject <uid>"); process.exit(1); }
@@ -888,7 +912,7 @@ async function run() {
         try { rejectUid = validateFlagValue(rawRejectUid, "uid"); }
         catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); return; }
         await drive.invitationReject(rejectUid);
-        console.log("Invitation rejected.");
+        done("Invitation rejected.");
       } else {
         console.error("Usage: invitation list | invitation accept <uid> | invitation reject <uid>");
         process.exit(1);
@@ -905,7 +929,7 @@ async function run() {
         try { albumName = validateName(rawAlbumName); }
         catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); return; }
         await drive.createAlbum(albumName);
-        console.log(`Album created: ${albumName}`);
+        done(`Album created: ${albumName}`);
       } else if (sub === "update") {
         const albumPath = requirePath(rest[0], "album update <path> [--name] [--cover-photo-uid]");
         const rawNewName = getFlag("--name");
@@ -922,7 +946,7 @@ async function run() {
           coverPhotoUid = rawCoverPhotoUid ? validateName(rawCoverPhotoUid) : undefined;
         } catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); return; }
         await drive.updateAlbum(albumPath, newName, coverPhotoUid);
-        console.log(`Album updated: ${newName ? `/albums/${newName}` : albumPath}`);
+        done(`Album updated: ${newName ? `/albums/${newName}` : albumPath}`);
       } else if (sub === "delete") {
         const albumPath = requirePath(rest[0], "album delete <path> [--force] [--save] --confirm");
         if (!args.includes("--confirm")) {
@@ -930,7 +954,7 @@ async function run() {
           process.exit(1);
         }
         await drive.deleteAlbum(albumPath, args.includes("--force"), args.includes("--save"));
-        console.log(`Album deleted: ${albumPath}`);
+        done(`Album deleted: ${albumPath}`);
       } else if (sub === "photos") {
         const albumPath = requirePath(rest[0], "album photos <path>");
         print(await drive.listAlbumPhotos(albumPath, args.includes("--load-details")));
@@ -938,12 +962,12 @@ async function run() {
         const albumPath = requirePath(rest[0], "album add-photo <album-path> <photo-path>");
         const photoPath = requirePath(rest[1], "album add-photo <album-path> <photo-path>");
         await drive.addPhotoToAlbum(albumPath, photoPath);
-        console.log(`Added ${photoPath} to ${albumPath}`);
+        done(`Added ${photoPath} to ${albumPath}`);
       } else if (sub === "remove-photo") {
         const albumPath = requirePath(rest[0], "album remove-photo <album-path> <photo-path>");
         const photoPath = requirePath(rest[1], "album remove-photo <album-path> <photo-path>");
         await drive.removePhotoFromAlbum(albumPath, photoPath);
-        console.log(`Removed ${photoPath} from ${albumPath}`);
+        done(`Removed ${photoPath} from ${albumPath}`);
       } else {
         console.error("Usage: album list | album create <name> | album update <path> | album delete <path> | album photos <path> | album add-photo <album> <photo> | album remove-photo <album> <photo>");
         process.exit(1);
@@ -970,7 +994,7 @@ async function run() {
           console.error("Strategy 'remove' deletes the existing LOCAL file before downloading.\nPass --confirm to proceed.");
           process.exit(1);
         }
-        print(await drive.photoDownload(photoPaths, localFolderValidated, conflictRaw as PhotoDownloadConflictStrategy));
+        printTransfer(await drive.photoDownload(photoPaths, localFolderValidated, conflictRaw as PhotoDownloadConflictStrategy));
       } else if (sub === "upload") {
         if (rest.length === 0) { console.error("Usage: photo upload <local>... [--conflict X]"); process.exit(1); return; }
         const localPaths: string[] = [];
@@ -982,7 +1006,7 @@ async function run() {
           console.error(`Invalid --conflict value: ${conflictRaw}. Must be skip or rename.`);
           process.exit(1);
         }
-        print(await drive.photoUpload(localPaths, conflictRaw as PhotoUploadConflictStrategy));
+        printTransfer(await drive.photoUpload(localPaths, conflictRaw as PhotoUploadConflictStrategy));
       } else {
         console.error("Usage: photo timeline [--load-details] | photo download <photo>... <local> | photo upload <local>...");
         process.exit(1);

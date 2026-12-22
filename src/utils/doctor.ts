@@ -56,7 +56,7 @@ async function cliChecks(): Promise<{ checks: Check[]; cliPath?: string }> {
       ? { id: "auth", status: "ok", message: "Authenticated" }
       : { id: "auth", status: "fail", message: "Not authenticated", hint: "Run `proton-drive auth login`." });
   } catch (e) {
-    checks.push({ id: "auth", status: "fail", message: `Authentication probe failed: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`, hint: "Run `proton-drive auth status` to investigate." });
+    checks.push({ id: "auth", status: "fail", message: `Authentication probe failed: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`, hint: "This is not necessarily an expired login. Run `proton-drive filesystem info /my-files` to see the error." });
   }
   return { checks, cliPath };
 }

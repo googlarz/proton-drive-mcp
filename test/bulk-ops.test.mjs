@@ -52,7 +52,8 @@ describe("loadListing + plan with the injected runner (plan step never mutates)"
     const svc = new DriveService(r.fn);
     const srcs = ["/my-files/a/x.txt", "/my-files/a/y.txt"];
     const listing = await loadListing(svc, foldersToList(srcs, "/my-files/dst"));
-    assert.deepEqual(r.calls.map((c) => c[2]).sort(), ["/my-files/a", "/my-files/dst"]);
+    // /my-files is listed for the destination folder's uid, which the approval is bound to.
+    assert.deepEqual(r.calls.map((c) => c[2]).sort(), ["/my-files", "/my-files/a", "/my-files/dst"]);
     assert.deepEqual(planBulkMove(srcs, "/my-files/dst", listing).problems, []);
     assert.deepEqual(r.mutations(), []);
     const missing = await loadListing(svc, ["/my-files/none"]);

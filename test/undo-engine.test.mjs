@@ -444,7 +444,7 @@ describe("drive_undo: folder listings", () => {
           seen.max = Math.max(seen.max, ++seen.now);
           try { await new Promise((r) => setTimeout(r, 20)); return await drive.list(path, opts); } finally { seen.now--; }
         },
-        listTrash: () => drive.listTrash(),
+        listEntries: (path, opts) => drive.listEntries(path, opts),
         restoreMany: (p) => drive.restoreMany(p),
         moveMany: (a, b) => drive.moveMany(a, b),
         move: (a, b) => drive.move(a, b),

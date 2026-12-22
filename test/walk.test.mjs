@@ -291,7 +291,7 @@ describe("walkTree", () => {
     const runner = async (args) => {
       if (args[1] === "list") return tree[args[2]];
       writes.push(args[1]);
-      return args[1] === "upload" ? { transferredItems: 1, skippedItems: 0, failedItems: 0 } : [];
+      return args[1] === "upload" ? { transferredItems: 1, skippedItems: 0, failedItems: 0 } : [{ uid: "w", ok: true }];
     };
     const svc = new DriveService(runner);
     const cases = [
@@ -347,7 +347,7 @@ describe("walkTree", () => {
 
   it("trashing an item also drops cached /trash walks", async () => {
     const tree = { ...small(), "/trash": [] };
-    const svc = new DriveService(async (args) => (args[1] === "list" ? tree[args[2]] : []));
+    const svc = new DriveService(async (args) => (args[1] === "list" ? tree[args[2]] : [{ uid: "w", ok: true }]));
     await walkTree(svc, "/trash", { refresh: true });
     assert.equal((await walkTree(svc, "/trash")).fromCache, true);
     await svc.trash("/my-files/a/x.pdf");

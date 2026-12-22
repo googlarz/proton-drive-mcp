@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.14.2 — 2026-12-22
+
+Fixes from a review of 1.14.1.
+
+### Behaviour changes
+- `drive_restore` now asks you for approval in `human` mode (also by `uid`): an item goes back to where it was, which may be a folder shared with others. In `human` and `strict` mode it takes only an item directly under `/trash/` or `/photos-trash/`, refuses one that is unlisted, shares its name or has no uid before asking, binds the approval to that item's id and restores nothing if it changed while the question was open. `model` mode binds no id.
+- Results are checked strictly. No CLI output is a failed listing, not an empty folder. Move, copy, trash and restore succeed only with one confirmed result per item, file uploads and downloads only with a summary, and truncated JSON is an error. An operation the server used to report as done can now be reported as unknown. For permanent delete and photo upload/download, whose output is not confirmed on the real CLI, an explicit failure is an error and anything unrecognised is reported as unverified, without counts.
+- A change that involves the trash now waits at most 30 seconds behind a replacing upload or `drive_empty_trash`, then is refused as busy with nothing changed.
+- `proton-drive-cli` exits with status 1 when a transfer has failed items, and with `--json` answers a change with a JSON object.
+- Approval text: who, role and expiry come before the paths; where every item must be seen, no value is shortened (a long one goes to the terminal instead of the macOS dialog).
+
+### Security
+- In `human` and `strict` mode, approvals of bulk move, bulk trash and cleanup are bound to the items' ids, not only to paths (cleanup also to the kept copy and file revisions). When `drive_share_set_url` has read a link's settings, it reads them again before changing the link and refuses if they differ.
+- Trash, restore, delete, undo and replacing uploads wait while `drive_empty_trash` checks the list and empties.
+- Local writes are refused into the index/cache folder, `.gitconfig` and `.config/git`; sync-folder writes replace the file atomically. The `drive_search` query is redacted in the audit log.
+
+### Fixed
+- Logging out through the server, or the server seeing another account, drops cached folder walks; the undo journal follows the account. A login changed outside the server (for example in a terminal) is noticed only when the server next asks for the account: until then cached walks can show the earlier account's names for up to 5 minutes (10 with the persistent index). Sharing, invitation and album changes invalidate cached walks.
+- A move with a new name that stops half way says where the item is now.
+- After the upgrade the content index reads the files it already holds once more (over several updates if it reaches the per-run limits).
+- Undo restores only into the recorded folder, reports items it could not verify as `unknown`, and can follow a move that stopped half way. Cleanup no longer promises undo for items it has no record of.
+- Entries whose name cannot be verified are skipped, not walked or changed; cleanup refuses two items with one path.
+- `drive_checkup` no longer calls a folder empty when it holds content the scan leaves out, sees sharing above the folder it checks and shows `external: "unknown"` when sharing was not looked up. `drive_sync_plan` lists what it could not compare as `unverified`. `photoCount` is absent, not 0, when the CLI does not report it. The content index notices replaced files.
+- The cleanup plan and approval mark a duplicate copy that is shared (possible with `verify: true`).
+- Capped text extraction no longer offers a next page it cannot give. The startup cleanup of temp folders removes only folders this server marked as its own. Sign-in hints no longer call every failed check an expired login.
+- `setup-claude-desktop` keeps the other settings of an existing entry. Upload and download tools are annotated as destructive (their `replace` / `remove` strategies are).
+- A GitHub release gets its `.mcpb` bundle only for a tested commit on `main`; the bundle includes the linked documents.
+
 ## 1.14.1 — 2026-12-15
 
 ### Added

@@ -141,9 +141,9 @@ const EXPECTED = {
   drive_version: { ...R, openWorldHint: false },
   drive_list: R, drive_info: R, drive_size: R, drive_share_status: R, drive_list_trash: R, drive_list_invitations: R,
   photos_list_albums: R, photos_list_album_photos: R, photos_list_timeline: R,
-  drive_upload: { destructiveHint: false, openWorldHint: true },
-  drive_download: { destructiveHint: false, openWorldHint: true },
-  photos_download: { destructiveHint: false, openWorldHint: true },
+  drive_upload: { destructiveHint: true, openWorldHint: true },
+  drive_download: { destructiveHint: true, openWorldHint: true },
+  photos_download: { destructiveHint: true, openWorldHint: true },
   photos_upload: { destructiveHint: false, openWorldHint: true },
   drive_mkdir: W, drive_rename: W, drive_move: W, drive_restore: W, drive_invitation_accept: W,
   photos_create_album: W, photos_update_album: W, photos_add_to_album: W,
@@ -338,7 +338,7 @@ describe("elicitation for gated tools", () => {
   });
 
   // ---- what the human sees ----
-  it("long values keep head and tail, control characters are neutralised", async () => {
+  it("a permanent delete shows long names in full, so two of them never read the same", async () => {
     const a = "/trash/" + "A".repeat(300) + "-first.txt";
     const b = "/trash/" + "A".repeat(300) + "-second.txt";
     const seen = [];
@@ -348,8 +348,8 @@ describe("elicitation for gated tools", () => {
     }, "json", { FAKE_TRASH_NAMES: [a, b].map((p) => p.slice("/trash/".length)).join(",") });
     assert.match(seen[0], /-first\.txt/);
     assert.match(seen[1], /-second\.txt/);
-    assert.ok(seen[0].includes("…"));
-    assert.ok(seen[0].length < 700);
+    assert.ok(seen[0].includes(a));
+    assert.ok(seen[1].includes(b));
     assert.notEqual(seen[0], seen[1]);
   });
 

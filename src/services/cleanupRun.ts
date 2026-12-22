@@ -1,10 +1,11 @@
 import type { DriveService } from "./drive.js";
 import { ROOT_PATHS, splitRemotePath } from "./drive.js";
-import { walkTree, DEFAULT_EXCLUDE, staleFields, type WalkResult } from "./walk.js";
+import { walkTree, toNode, DEFAULT_EXCLUDE, staleFields, type WalkNode, type WalkResult } from "./walk.js";
 import { driveSharingAudit, findDuplicateCandidates, makeDriveHasher, summarizeTrash, verifyGroups, type DuplicateGroup, type Hasher } from "./analytics.js";
 import { computeCheckup, checkupFindingPage, type CheckupFinding, type SharingAuditInput } from "./checkup.js";
 import { planCleanup, type CleanupFix, type CleanupPlanOk } from "./cleanup.js";
 import { callContext } from "../utils/subprocess.js";
+import { stripTrailingSlashes } from "../utils/validation.js";
 
 /**
  * Server-side orchestration of drive_checkup and the plan step of drive_cleanup (1.12.0). Read-only: nothing here changes Drive.
@@ -44,6 +45,8 @@ export async function runCheckup(drive: DriveService, o: CheckupRunOptions, now 
   };
   const extraCaveats: string[] = [];
   if (walk.stale) extraCaveats.push("The listing comes from the saved folder index and can be out of date; pass refresh=true for a current one.");
+  const above = await rootSharing(drive, o.path);
+  if (above.state === "unknown") extraCaveats.push(`Could not determine whether ${o.path} or a folder above it is shared, so exposure inherited from there may be missing.`);
 
   // A partial scan returns at once ("call again"): the sharing audit would only add calls to a result that is incomplete anyway.
   const wantSharing = o.sharing && !walk.partial;
@@ -52,7 +55,9 @@ export async function runCheckup(drive: DriveService, o: CheckupRunOptions, now 
   if (wantSharing && needsAudit) {
     try {
       // The audit reads the walk it is given: no second walk, no second time budget.
-      audit = await driveSharingAudit(drive, { path: o.path }, { walk: async () => walk });
+      // Shared folders above the scope go first, so the audit's cap cannot drop them.
+      const shared = above.context.filter((n) => n.isShared || n.isSharedByUrl);
+      audit = await driveSharingAudit(drive, { path: o.path }, { walk: async () => ({ ...walk, nodes: [...shared, ...walk.nodes] }) });
     } catch (e) {
       extraCaveats.push(`The sharing audit failed (${e instanceof Error ? e.message : String(e)}), so link expiry and invitee details are unknown.`);
     }
@@ -61,9 +66,10 @@ export async function runCheckup(drive: DriveService, o: CheckupRunOptions, now 
   if (o.finding !== undefined) {
     const page = checkupFindingPage(walk.nodes, o.finding, {
       limit: o.limit, offset: o.offset, olderThanDays: o.olderThanDays, minSizeMB: o.minSizeMB, now,
-      rootPath: o.path, complete: walk.complete && !walk.partial, sharingAudit: audit,
+      rootPath: o.path, complete: walk.complete && !walk.partial, sharingAudit: audit, context: above.context,
     });
     const caveats = [...extraCaveats];
+    if (audit?.errors?.length) caveats.push(`${audit.errors.length} sharing status check(s) failed, so external access and link expiry are unknown for those items.`);
     if (walk.partial) caveats.push("The scan is partial (the drive walk was still running): call again in a minute for the full list.");
     else if (!walk.complete) caveats.push("The scan is incomplete (some folders could not be listed), so the list can be too short.");
     if (!o.sharing && (o.finding === "public-links" || o.finding === "outside-access")) caveats.push("Sharing details were skipped (sharing: false): expiry and external invitees are unknown.");
@@ -82,7 +88,7 @@ export async function runCheckup(drive: DriveService, o: CheckupRunOptions, now 
     }
   }
   const summary = computeCheckup({
-    nodes: walk.nodes, rootPath: o.path, trash, sharingAudit: audit,
+    nodes: walk.nodes, context: above.context, rootPath: o.path, trash, sharingAudit: audit,
     opts: { olderThanDays: o.olderThanDays, minSizeMB: o.minSizeMB, now, sharing: wantSharing, scanInfo },
   });
   summary.caveats.push(...extraCaveats);
@@ -90,23 +96,31 @@ export async function runCheckup(drive: DriveService, o: CheckupRunOptions, now 
 }
 
 /**
- * Whether `path` or any folder above it is shared or under a public link. The walk lists children only, so this reads the
- * listing flags of `path` and of each ancestor (one listing per level, the same flags the walk uses). Anything that cannot be
- * determined counts as shared (fail closed), as the cleanup planner expects.
+ * The sharing state of `path` and the folders above it. The walk lists children only, so this reads the listing flags of `path`
+ * and of each ancestor (one listing per level, the same flags the walk uses). "unknown": nothing above is seen to be shared, but
+ * a level could not be checked. `context` holds the entries read, as walk nodes.
  */
-export async function pathOrAncestorShared(drive: DriveService, path: string): Promise<boolean> {
+export async function rootSharing(drive: DriveService, path: string): Promise<{ state: "shared" | "private" | "unknown"; context: WalkNode[] }> {
+  const context: WalkNode[] = [];
+  let shared = false, unknown = false;
   try {
-    for (let p = path; p !== "/" && !ROOT_PATHS.has(p); p = splitRemotePath(p).parent) {
+    for (let p = stripTrailingSlashes(path); p !== "/" && !ROOT_PATHS.has(p); p = splitRemotePath(p).parent) {
       const entry = (await drive.listEntries(splitRemotePath(p).parent)).find((e) => e.file.path === p);
-      if (!entry) return true;
+      if (!entry || typeof entry.item.uid !== "string") { unknown = true; continue; }
+      context.push(toNode(entry));
       const { isShared, isSharedByUrl } = entry.item;
-      if (isShared === true || isSharedByUrl === true) return true;
-      if (isShared === undefined && isSharedByUrl === undefined) return true;
+      if (isShared === true || isSharedByUrl === true) shared = true;
+      else if (isShared === undefined && isSharedByUrl === undefined) unknown = true;
     }
-    return false;
   } catch {
-    return true;
+    unknown = true;
   }
+  return { state: shared ? "shared" : unknown ? "unknown" : "private", context };
+}
+
+/** For the cleanup planner: anything that cannot be determined counts as shared (fail closed). */
+export async function pathOrAncestorShared(drive: DriveService, path: string): Promise<boolean> {
+  return (await rootSharing(drive, path)).state !== "private";
 }
 
 export type CleanupRun = { plan: CleanupPlanOk; verified: boolean } | { refusal: string };

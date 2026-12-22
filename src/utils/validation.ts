@@ -49,11 +49,12 @@ export function stripTrailingSlashes(path: string): string {
 // Permanent delete: exactly one item directly under a trash root may be named. The CLI refuses live paths too, but a
 // mistake there cannot be undone, so it is not relied on. A "/" in the name must be escaped ("a\/b"); further down the
 // trash, items cannot be told apart from same-named ones, so nested paths are refused.
-export function validateTrashPath(path: unknown): string {
+export function validateTrashPath(path: unknown, action: "delete" | "restore" = "delete"): string {
   const p = validateRemotePath(path);
   const name = p.match(/^\/(?:trash|photos-trash)\/(.+)$/s)?.[1];
   if (name === undefined || /(?<!\\)\//.test(name)) {
-    throw new Error(`Permanent delete only accepts one item directly under /trash/ or /photos-trash/, not ${p}. Nothing was deleted. Pass the trash path or uid of the item as drive_list_trash shows it (drive_trash an item first if it is not in the trash).`);
+    const [what, done] = action === "delete" ? ["Permanent delete", "deleted"] : ["Restore", "restored"];
+    throw new Error(`${what} only accepts one item directly under /trash/ or /photos-trash/, not ${p}. Nothing was ${done}. Pass the trash path or uid of the item as drive_list_trash shows it (drive_trash an item first if it is not in the trash).`);
   }
   return p;
 }

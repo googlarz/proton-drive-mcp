@@ -367,12 +367,20 @@ function parseJsonLoose(raw: string): unknown {
     if (start !== "{" && start !== "[") continue;
     tried++;
     try { return JSON.parse(lines.slice(i).join("\n")); } catch { /* next candidate */ }
+    // This line opens a JSON document that does not parse (cut off, or followed by a notice): a later line is inside it,
+    // and returning that inner value would turn a partial answer into a complete one.
+    // (A line that is complete JSON on its own, such as a progress record, holds nothing inside it.)
+    if (JSON_OPENER.test(lines[i]) && !isJson(lines[i])) break;
   }
   const value = parseBeforeTrailer(lines);
   if (value !== undefined) return value;
   throw new Error("no JSON found");
 }
 
+const isJson = (text: string): boolean => {
+  try { JSON.parse(text); return true; } catch { return false; }
+};
+const JSON_OPENER = /^\s*(?:[[{]\s*$|\[\s*[[{"]|\{\s*")/;
 const MAX_TRAILING_LINES = 3;
 // A line that could belong to a JSON document; anything else after a complete value is a notice such as "Update available".
 const JSON_LIKE_LINE = /^[{}[\]",:]/;

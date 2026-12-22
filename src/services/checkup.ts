@@ -20,7 +20,7 @@
 import type { WalkNode } from "./walk.js";
 import { findDuplicateCandidates } from "./analytics.js";
 import { looksSecret } from "./contentIndex.js";
-import { CLEANUP_MIN_SIZE } from "./cleanup.js";
+import { CLEANUP_MIN_SIZE, emptinessOf } from "./cleanup.js";
 import { joinRemote } from "./drive.js";
 import { stripTrailingSlashes } from "../utils/validation.js";
 
@@ -49,6 +49,8 @@ const MIB = 1024 ** 2;
 export interface SharingAuditInput {
   items: { path: string; publicLink?: { role?: string; expiresAt?: string; passwordProtected?: boolean }; invitees?: unknown[]; pending?: unknown[]; flags?: string[] }[];
   capped?: boolean;
+  /** Items whose status lookup failed: their sharing details are unknown, not absent. */
+  errors?: { path: string; error: string }[];
 }
 
 export interface ScanInfo { files: number; folders: number; bytes: number; complete: boolean; partial?: boolean; ageMs: number }
@@ -96,6 +98,8 @@ export interface CheckupPageOptions {
   /** Whether the walk was complete. Empty folders are only listed when this is true. */
   complete?: boolean;
   sharingAudit?: SharingAuditInput;
+  /** The walked folder and the folders above it (the walk lists only what is below), for sharing inherited from them. */
+  context?: WalkNode[];
 }
 
 // ---- helpers ---------------------------------------------------------------
@@ -179,7 +183,7 @@ function duplicateItems(nodes: WalkNode[], rootPath: string | undefined, via: Ma
     // (cleanup ignores smaller files, so `fixableCount` must not count them), all inside the root, nothing shared.
     const eligible = g.kind === "claimed-sha1" && sizes.size === 1 && [...sizes][0] >= CLEANUP_MIN_SIZE
       && g.members.every((m) => (rootPath === undefined || m.path.startsWith(joinRemote(stripTrailingSlashes(rootPath), ""))) && via.get(m) === undefined);
-    bytes += g.members.reduce((s, m) => s + sizeOf(m), 0) - Math.max(...g.members.map(sizeOf));
+    bytes += g.members.reduce((s, m) => s + sizeOf(m), 0) - g.members.reduce((max, m) => Math.max(max, sizeOf(m)), 0);
     for (const m of g.members) {
       if (m === keeper) continue;
       if (eligible) fixable++;
@@ -190,17 +194,8 @@ function duplicateItems(nodes: WalkNode[], rootPath: string | undefined, via: Ma
 }
 
 function emptyFolders(nodes: WalkNode[]): CheckupItem[] {
-  const byUid = new Map<string, WalkNode>();
-  const byPathMap = new Map<string, WalkNode>();
-  for (const n of nodes) { byUid.set(n.uid, n); byPathMap.set(n.path, n); }
-  const parent = (n: WalkNode): WalkNode | undefined =>
-    (n.parentUid !== undefined ? byUid.get(n.parentUid) : undefined) ?? byPathMap.get(parentOf(n.path));
-  const hasFile = new Set<WalkNode>();
-  for (const n of nodes) {
-    if (n.type !== "file") continue;
-    for (let p = parent(n); p && !hasFile.has(p); p = parent(p)) hasFile.add(p);
-  }
-  return nodes.filter((n) => n.type === "folder" && !hasFile.has(n)).map((n) => ({ path: n.path }));
+  const { isEmpty } = emptinessOf(nodes);
+  return nodes.filter((n) => n.type === "folder" && isEmpty(n)).map((n) => ({ path: n.path }));
 }
 
 function largeOld(nodes: WalkNode[], o: { olderThanDays: number; minSizeMB: number; now: number }): CheckupItem[] {
@@ -232,12 +227,15 @@ function publicLinks(nodes: WalkNode[], audit: SharingAuditInput | undefined): (
   });
 }
 
-function outsideAccess(nodes: WalkNode[], audit: SharingAuditInput | undefined): (CheckupItem & { external: boolean })[] {
+function outsideAccess(nodes: WalkNode[], audit: SharingAuditInput | undefined): (CheckupItem & { external: boolean | "unknown" })[] {
   const ap = auditByPath(audit);
-  return nodes.filter((n) => n.isShared).map((n) => ({
-    path: n.path, type: n.type, size: n.size, mtime: nodeTime(n),
-    external: ap.get(n.path)?.flags?.includes("external-invitee") === true,
-  }));
+  return nodes.filter((n) => n.isShared).map((n) => {
+    const checked = ap.get(n.path); // absent: not looked up, beyond the audit cap, or the lookup failed
+    return {
+      path: n.path, type: n.type, size: n.size, mtime: nodeTime(n),
+      external: checked ? checked.flags?.includes("external-invitee") === true : ("unknown" as const),
+    };
+  });
 }
 
 function sensitiveExposed(nodes: WalkNode[], via: Map<WalkNode, string | undefined>): CheckupItem[] {
@@ -261,7 +259,12 @@ export function scorePoints(finding: CheckupFinding, units: number): number {
 
 // ---- public API -------------------------------------------------------------
 
+const failedChecks = (audit: SharingAuditInput | undefined): string[] =>
+  audit?.errors?.length ? [`${audit.errors.length} sharing status check(s) failed, so external access and link expiry are unknown for those items.`] : [];
+
 export function computeCheckup(input: {
+  /** See CheckupPageOptions.context. */
+  context?: WalkNode[];
   nodes: WalkNode[];
   rootPath: string;
   trash: { count: number; bytes: number };
@@ -272,7 +275,8 @@ export function computeCheckup(input: {
   const olderThanDays = opts.olderThanDays ?? 365;
   const minSizeMB = opts.minSizeMB ?? 50;
   const nodes = prepared(input.nodes);
-  const via = sharedVia(nodes);
+  const shareable = prepared([...(input.context ?? []), ...nodes]);
+  const via = sharedVia(shareable);
   const findings: CheckupFindingSummary[] = [];
   const units: Partial<Record<CheckupFinding, number>> = {};
   const caveats: string[] = [];
@@ -309,7 +313,7 @@ export function computeCheckup(input: {
     });
   }
 
-  const pl = publicLinks(nodes, sharingAudit);
+  const pl = publicLinks(shareable, sharingAudit);
   if (pl.length > 0) {
     const noExpiry = pl.filter((p) => !p.expiryKnown).length;
     if (noExpiry > 0) units["public-links"] = noExpiry;
@@ -319,16 +323,17 @@ export function computeCheckup(input: {
     });
   }
 
-  const oa = outsideAccess(nodes, sharingAudit);
+  const oa = outsideAccess(shareable, sharingAudit);
   if (oa.length > 0) {
     units["outside-access"] = oa.length;
     findings.push({
-      id: "outside-access", severity: oa.some((o) => o.external) ? "warn" : "info", count: oa.length, fix: "manual", samples: samplesOf(oa),
+      // An unknown answer is not reassuring when the check was asked for.
+      id: "outside-access", severity: oa.some((o) => o.external === true || (opts.sharing && o.external === "unknown")) ? "warn" : "info", count: oa.length, fix: "manual", samples: samplesOf(oa),
       next: "Items shared with other accounts; review who has access with drive_share_status and remove access with drive_share_revoke if it is no longer needed.",
     });
   }
 
-  const se = sensitiveExposed(nodes, via);
+  const se = sensitiveExposed(shareable, via);
   if (se.length > 0) {
     units["sensitive-exposed"] = se.length;
     findings.push({
@@ -348,6 +353,7 @@ export function computeCheckup(input: {
   }
 
   if (!opts.sharing) caveats.push("Sharing details were skipped (sharing: false): public link expiry and external invitees are unknown.");
+  caveats.push(...failedChecks(sharingAudit));
   if (sharingAudit?.capped) caveats.push("The sharing audit looks at the first 100 shared items only, so expiry and invitee details can be missing for the rest.");
   if (opts.scanInfo.partial) caveats.push("The scan is partial: the drive walk was still running. Call again in a minute for the full result.");
   else if (!opts.scanInfo.complete) caveats.push("The scan is incomplete (some folders could not be listed), so counts can be too low.");
@@ -376,18 +382,19 @@ export function checkupFindingPage(nodesIn: WalkNode[], finding: CheckupFinding,
   const limit = Math.min(MAX_PAGE_LIMIT, Math.max(1, Math.floor(opts.limit ?? DEFAULT_PAGE_LIMIT)));
   const offset = Math.max(0, Math.floor(opts.offset ?? 0));
   const nodes = prepared(nodesIn);
+  const shareable = prepared([...(opts.context ?? []), ...nodesIn]);
   let all: CheckupItem[] = [];
   let note: string | undefined;
   switch (finding) {
-    case "duplicates": all = duplicateItems(nodes, opts.rootPath, sharedVia(nodes)).items; break;
+    case "duplicates": all = duplicateItems(nodes, opts.rootPath, sharedVia(shareable)).items; break;
     case "empty-folders":
       if (opts.complete === true) all = emptyFolders(nodes);
       else note = "The scan was not complete, so empty folders are not listed.";
       break;
     case "large-old": all = largeOld(nodes, { olderThanDays: opts.olderThanDays ?? 365, minSizeMB: opts.minSizeMB ?? 50, now: opts.now }); break;
-    case "public-links": all = publicLinks(nodes, opts.sharingAudit).map(({ expiryKnown: _e, editor: _d, ...rest }) => rest); break;
-    case "outside-access": all = outsideAccess(nodes, opts.sharingAudit); break;
-    case "sensitive-exposed": all = sensitiveExposed(nodes, sharedVia(nodes)); break;
+    case "public-links": all = publicLinks(shareable, opts.sharingAudit).map(({ expiryKnown: _e, editor: _d, ...rest }) => rest); break;
+    case "outside-access": all = outsideAccess(shareable, opts.sharingAudit); break;
+    case "sensitive-exposed": all = sensitiveExposed(shareable, sharedVia(shareable)); break;
     case "trash": note = "Trash items are not part of the walked tree; list them with drive_list_trash."; break;
   }
   const items = all.slice(offset, offset + limit);
