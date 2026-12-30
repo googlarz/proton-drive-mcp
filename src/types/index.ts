@@ -54,6 +54,9 @@ export interface UploadResult {
   uploaded: number;
   skipped: number;
   failed: number;
+  /** Remote paths of what was uploaded; empty when they cannot be known (remotePathsNote says why). */
+  remotePaths: string[];
+  remotePathsNote?: string;
 }
 
 export interface DownloadResult {
@@ -106,6 +109,8 @@ export interface PublicLink {
   url?: string;
   role?: ShareRole;
   expirationTime?: string;
+  /** Never the password itself. Absent when the outcome is unverified. */
+  passwordProtected?: boolean;
   warning?: string;
   /** The CLI returned no link URL: nothing proves the link was set. */
   outcomeUnverified?: true;

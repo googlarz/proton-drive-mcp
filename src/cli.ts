@@ -63,7 +63,7 @@ Commands:
          [--min-size B] [--max-size B] [--after DATE] [--before DATE] [--sort name|size|mtime]
          [--limit N] [--offset N] [--refresh]
                                            Find files/folders under path (default /my-files) in one walk
-  mkdir <path>                             Create a new folder
+  mkdir <path> [--parents]                 Create a new folder (--parents: missing parents too)
   upload <local> <remote> [--file-conflict X] [--folder-conflict X] [--skip-thumbnails] [--confirm]
                                            Upload file/folder (files: skip/create-new-revision/rename/replace; folders: skip/merge/rename/replace;
                                            'replace' trashes the existing remote item and needs --confirm)
@@ -166,7 +166,7 @@ const COMMAND_FLAGS: Record<string, string> = {
   auth: "", version: "", list: "", info: "--verbose", read: "--max-chars= --offset=",
   tree: "--depth= --limit= --folders-only --refresh",
   search: "--query= --glob= --type= --media-type= --ext= --min-size= --max-size= --after= --before= --sort= --limit= --offset= --refresh",
-  mkdir: "", upload: "--file-conflict= --folder-conflict= --skip-thumbnails --confirm", download: "--file-conflict= --folder-conflict= --confirm",
+  mkdir: "--parents", upload: "--file-conflict= --folder-conflict= --skip-thumbnails --confirm", download: "--file-conflict= --folder-conflict= --confirm",
   rename: "", move: "", delete: "--uid= --confirm", copy: "--name=", restore: "--uid=",
   share: "", "share audit": "--refresh", "share invite": "--message=", "share remove-all": "--confirm", "share set-url": "--role= --password= --expiration= --reset-settings",
   trash: "", "trash empty": "--confirm", "bulk-move": "--confirm", "bulk-trash": "--confirm",
@@ -684,10 +684,18 @@ async function run() {
       break;
     }
 
-    case "mkdir":
-      await drive.mkdir(requirePath(sub, "mkdir <path>"));
-      done("Folder created.");
+    case "mkdir": {
+      const mkdirPath = requirePath(sub, "mkdir <path> [--parents]");
+      if (args.includes("--parents")) {
+        const folders = await drive.missingFolders(mkdirPath);
+        await drive.createFolders(folders);
+        done(folders.length ? `Folders created: ${folders.join(", ")}` : `Folder already exists: ${mkdirPath}`);
+      } else {
+        await drive.mkdir(mkdirPath);
+        done("Folder created.");
+      }
       break;
+    }
 
     case "delete": {
       const delUid = getFlag("--uid");

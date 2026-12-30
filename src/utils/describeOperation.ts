@@ -75,7 +75,9 @@ export function describeOperation(op: Operation): string {
         : `Write the file ${name("path")} in Proton Drive.`;
       case "drive_copy": return `Copy ${name("sourcePath")} to ${whole("destinationPath")}.`;
       case "drive_move": return `Move ${name("sourcePath")} to ${whole("destinationPath")}.`;
-      case "drive_mkdir": return `Create the folder ${name("path")}.`;
+      case "drive_mkdir": return Array.isArray(v.folders) && v.folders.length > 1
+        ? `Create ${v.folders.length} folders, ending with ${name("path")}: the missing parent folders are created too.`
+        : `Create the folder ${name("path")}.`;
       case "drive_rename": return `Rename ${name("path")} to ${whole("newName", "a new name")}.`;
       case "drive_trash": return `Move ${name("path")} to the trash.${restorable(" You can restore it from the trash.")}`;
       case "drive_restore": return `Restore ${v.path ? name("path") : name("item")} from the trash. It goes back where it was, which the trash does not show: it may be a shared folder, whose members would then see it.`;

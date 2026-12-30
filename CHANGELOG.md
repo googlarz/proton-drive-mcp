@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.15.0 — 2026-12-30
+
+- `drive_mkdir` takes `parents: true` (CLI: `mkdir <path> --parents`): missing parent folders are created like `mkdir -p`, existing folders are fine. When an approval is needed it lists every folder that will be created, and allowed roots are checked for each.
+- `drive_upload` (and CLI `upload`) returns `remotePaths`. It is empty, with `remotePathsNote` saying why, when the resulting name cannot be known (rename strategy, skipped or failed items).
+- `drive_share_set_url` returns `passwordProtected` (true/false when a link URL is returned; never the password you passed, though a generated one can be returned). `drive_share_status`, `drive_sharing_audit` and `drive_share_expiry_report` already reported this.
+
 ## 1.14.3 — 2026-12-30
 
 Fixes from a review of 1.14.2.
