@@ -17,6 +17,8 @@ import type {
 import { runDrive as defaultRunDrive, runDriveRaw as defaultRunDriveRaw, type RunOptions } from "../utils/subprocess.js";
 import { DriveCliError, DriveNotAuthenticatedError, DriveParseError } from "../utils/errors.js";
 import { hasControlChars, validateName, validateTrashPath } from "../utils/validation.js";
+import { statSync, type Stats } from "node:fs";
+import { basename } from "node:path";
 import { invalidatePath, invalidatePaths, resetAccountState } from "./walk.js";
 
 // A trashed item shows up in the trash listings, so cached trash walks go stale too.
@@ -267,6 +269,27 @@ function mapPhoto(item: Record<string, unknown>): AlbumPhoto {
   };
 }
 
+/** The CLI reports counts only: a path is given just when those counts and the strategy leave no doubt about the name. */
+function uploadedPaths(
+  target: string,
+  local: Stats | undefined,
+  summary: TransferSummary,
+  fileStrategy: FileConflictStrategy,
+  folderStrategy: FolderConflictStrategy
+): { remotePaths: string[]; remotePathsNote?: string } {
+  const unknown = (why: string) => ({ remotePaths: [], remotePathsNote: `Resulting remote path not reported: ${why}. Check the destination with drive_list.` });
+  if (summary.failedItems > 0) return unknown("some items failed");
+  if (summary.skippedItems > 0) return unknown("some items were skipped");
+  if (summary.transferredItems === 0) return unknown("nothing was transferred");
+  if (!local) return unknown("the local item could not be read");
+  if (fileStrategy === "rename" || folderStrategy === "rename") return unknown("with the 'rename' strategy the resulting names are not known");
+  if (local.isDirectory()) {
+    return { remotePaths: [target], remotePathsNote: "This is the uploaded folder; the items inside it are not listed." };
+  }
+  if (summary.transferredItems !== 1) return unknown("the CLI counted more than one item for a single file");
+  return { remotePaths: [target] };
+}
+
 export class DriveService {
   private readonly run: Runner;
   private readonly runRaw: RawRunner;
@@ -389,6 +412,8 @@ export class DriveService {
     folderConflictStrategy: FolderConflictStrategy = "skip",
     skipThumbnails = false
   ): Promise<UploadResult> {
+    // Looked at before the upload: the local item may be gone or different afterwards.
+    const local = statSync(localPath, { throwIfNoEntry: false });
     // finally: a partly completed upload that then fails also changes the tree.
     let result: unknown;
     try {
@@ -416,6 +441,7 @@ export class DriveService {
       uploaded: summary.transferredItems,
       skipped: summary.skippedItems,
       failed: summary.failedItems,
+      ...uploadedPaths(joinRemote(remotePath, escapeNameForPath(basename(localPath))), local, summary, fileConflictStrategy, folderConflictStrategy),
     };
   }
 
@@ -455,6 +481,51 @@ export class DriveService {
     }
     validateName(name);
     try { await this.run(["filesystem", "create-folder", parent, name]); } finally { invalidatePath(remotePath); }
+  }
+
+  /**
+   * The folders `mkdir -p` would have to create for `remotePath`, outermost first; empty when it is already there.
+   * Roots are taken as given. Throws when a level is a file.
+   */
+  async missingFolders(remotePath: string): Promise<string[]> {
+    const chain: { path: string; parent: string; name: string }[] = [];
+    for (let path = remotePath; ;) {
+      const { parent, name } = splitRemotePath(path);
+      if (!name || parent === path || parent === "/") break;
+      chain.unshift({ path, parent, name });
+      path = parent;
+    }
+    if (chain.length === 0) throw new Error(`path must include a folder name to create below a root: ${remotePath}`);
+    let i = 0;
+    for (; i < chain.length; i++) {
+      const wanted = unescapeName(chain[i].name);
+      const found = (await this.list(chain[i].parent)).filter((f) => !f.nameUnavailable && f.name === wanted);
+      if (found.length === 0) break;
+      if (!found.some((f) => f.type === "folder")) throw new Error(`${chain[i].path} is a file, not a folder. Nothing was created.`);
+    }
+    const missing = chain.slice(i);
+    // All names are checked before the first folder is created.
+    for (const { path, name } of missing) {
+      if (name.includes("\\/")) throw new Error(`folder name must not contain '/': ${path}`);
+      validateName(name);
+    }
+    return missing.map((c) => c.path);
+  }
+
+  /** Creates the folders from missingFolders in order. A failure part way names the folders already made. */
+  async createFolders(paths: string[]): Promise<void> {
+    for (const [i, path] of paths.entries()) {
+      try {
+        await this.mkdir(path);
+      } catch (err) {
+        if (i === 0) throw err;
+        // Same error object, so its class still decides the result code; capped so the note survives truncation.
+        const note = ` Creating ${path} failed. Already created: ${paths.slice(0, i).join(", ")}.`;
+        if (!(err instanceof Error)) throw new Error(brief(err) + note);
+        err.message = brief(err) + note;
+        throw err;
+      }
+    }
   }
 
   // Returns metadata (including latest revision details) for a single file or
@@ -783,6 +854,8 @@ export class DriveService {
     if (expiration) args.push("--expiration", expiration);
     const result = await this.run(args);
     const link = this.parsePublicLink(result);
+    // set-url replaces the link's settings (confirmed live), so the link has a password exactly when one was passed.
+    if (link.url) link.passwordProtected = Boolean(password);
     if (droppedProtection) {
       link.warning = "This link previously had a password and/or expiration; set_url replaces link settings, so whichever of them you did not pass again was removed. Pass both password and expiration to keep them.";
     }

@@ -215,7 +215,7 @@ export function dialogLines(text: string): number {
 
 /** Operations whose every item the user must be able to see before saying yes. */
 function mustShowEveryItem(op: Operation): boolean {
-  return op.effect !== "reversible" || ["drive_bulk_move", "drive_bulk_trash", "drive_cleanup", "drive_restore", "drive_undo"].includes(op.tool) ||
+  return op.effect !== "reversible" || (op.tool === "drive_mkdir" && Array.isArray(op.fields.folders)) || ["drive_bulk_move", "drive_bulk_trash", "drive_cleanup", "drive_restore", "drive_undo"].includes(op.tool) ||
     ["fileConflictStrategy", "folderConflictStrategy", "conflictStrategy"].some((k) => ["replace", "remove", "create-new-revision"].includes(op.fields[k] as string));
 }
 

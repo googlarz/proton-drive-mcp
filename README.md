@@ -328,6 +328,7 @@ proton-drive-cli info /my-files/report.pdf       # full metadata, incl. revision
 proton-drive-cli read /my-files/notes.md --max-chars 5000   # text of a file, paged with --offset
 
 proton-drive-cli mkdir /my-files/NewFolder
+proton-drive-cli mkdir /my-files/a/b/c --parents   # also creates the missing parent folders
 
 proton-drive-cli upload ~/Documents/report.pdf /my-files/Reports
 proton-drive-cli upload "$PWD/dist" /my-files/Releases --file-conflict replace --folder-conflict merge --confirm   # replace trashes the old files
@@ -530,8 +531,8 @@ The server offers five MCP prompts (also declared in the MCPB manifest): `organi
 | `drive_read_many` | Read the text of up to 10 Drive files in one call, two at a time; per-file and total character caps; one failing file does not fail the rest. Content is untrusted data. See [Reading file contents](#reading-file-contents) | `paths` (max 10), `maxCharsPerFile?` (default 4000, max 20000), `maxTotalChars?` (default 40000, max 100000) |
 | `drive_tree` | Folder overview: per-folder file counts and size totals (largest first), depth-limited, cached 5 min | `path?`, `depth?` (default 2, max 10), `limit?`, `foldersOnly?`, `refresh?` |
 | `drive_search` | Find files/folders under a path in one cached walk: name (substring/glob; a glob containing `/` matches the path relative to `path`), type, extension, MIME prefix, size, modified date; sortable, paginated. Reports `walk.complete` — false means the walk was cut short and matches may be missing | `query?`, `glob?`, `path?`, `type?`, `mediaType?`, `extensions?`, `minSize?`, `maxSize?`, `modifiedAfter?`, `modifiedBefore?`, `sort?`, `limit?` (default 50, max 500), `offset?`, `refresh?` |
-| `drive_mkdir` | Create a new empty folder | `path` |
-| `drive_upload` | Upload local file or folder | `localPath`, `remotePath`, `fileConflictStrategy?` (skip/create-new-revision/rename/replace), `folderConflictStrategy?` (skip/merge/rename/replace), `replace` trashes the existing remote item and `create-new-revision` overwrites existing files, so both need your approval |
+| `drive_mkdir` | Create a new empty folder; `parents` also creates missing parent folders | `path`, `parents?` |
+| `drive_upload` | Upload local file or folder; returns `remotePaths` (empty with a note when the name cannot be known) | `localPath`, `remotePath`, `fileConflictStrategy?` (skip/create-new-revision/rename/replace), `folderConflictStrategy?` (skip/merge/rename/replace), `replace` trashes the existing remote item and `create-new-revision` overwrites existing files, so both need your approval |
 | `drive_download` | Download to local path | `remotePath`, `localPath`, `fileConflictStrategy?` (skip/rename/remove), `folderConflictStrategy?` (skip/merge/rename/remove), `remove` deletes the existing local item, so it needs your approval |
 | `drive_rename` | Rename in place, no move | `path`, `newName` |
 | `drive_move` | Move and/or rename | `sourcePath`, `destinationPath` |
@@ -552,7 +553,7 @@ The server offers five MCP prompts (also declared in the MCPB manifest): `organi
 | `drive_share_invite` | Invite a user (sends an email) ⚠️ | `path`, `email`, `role` (viewer/editor/admin), `message?` |
 | `drive_share_revoke` | Revoke one person's access (fails if not a member) ⚠️ | `path`, `email` |
 | `drive_share_remove_all` | Remove every member + pending invitation at once ⚠️ | `path` |
-| `drive_share_set_url` | Create/replace a public share link ⚠️ (`set-url` replaces all link settings; if the path already has a link with a password and/or expiration that the call omits, it is refused before any change unless `resetSettings: true`; an omitted `role` keeps the existing link's role (a new link is `viewer`) and the approval shows old and new settings; expiry max ~90 days) | `path`, `role?` (viewer/editor), `password?`, `expiration?`, `resetSettings?` |
+| `drive_share_set_url` | Create/replace a public share link ⚠️ (`set-url` replaces all link settings; if the path already has a link with a password and/or expiration that the call omits, it is refused before any change unless `resetSettings: true`; an omitted `role` keeps the existing link's role (a new link is `viewer`) and the approval shows old and new settings; expiry max ~90 days; the result says `passwordProtected`, never the password you passed (a generated one can be returned)) | `path`, `role?` (viewer/editor), `password?`, `expiration?`, `resetSettings?` |
 | `drive_share_remove_url` | Remove the public share link ⚠️ | `path` |
 | `drive_trash` | Move to trash | `path` |
 | `drive_sync_plan` | Read-only diff of a local folder vs a Drive folder (nothing transferred). `unverified` lists files that could not be compared or shown to be missing locally; `complete` is false when part of the local folder could not be read | `localPath`, `drivePath`, `direction?` (up/down/both), `ignore?`, `compare?` (size-mtime/sha1), `limit?` |

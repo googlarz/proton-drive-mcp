@@ -352,7 +352,7 @@ const TOOLS = [
   {
     name: "drive_upload",
     description:
-      "Upload a local file or folder to Proton Drive with end-to-end encryption; folders upload recursively. Returns {uploaded, skipped, failed} counts and fails the call if failed > 0 (e.g. quota exceeded, destination not found). File and folder conflict strategies are separate (CLI v0.8.0+), both default to 'skip'. The destination folder must exist (drive_mkdir creates it). To write text directly use drive_write_file.",
+      "Upload a local file or folder to Proton Drive with end-to-end encryption; folders upload recursively. Returns {uploaded, skipped, failed} counts and remotePaths (empty if the name is unknown) and fails the call if failed > 0 (e.g. quota exceeded, destination not found). File and folder conflict strategies are separate (CLI v0.8.0+), both default to 'skip'. The destination folder must exist (drive_mkdir creates it). To write text directly use drive_write_file.",
     annotations: { openWorldHint: true },
     inputSchema: {
       type: "object",
@@ -419,7 +419,7 @@ const TOOLS = [
   {
     name: "drive_mkdir",
     description:
-      "Create a new empty folder on Proton Drive. Fails if it exists or the parent is missing; does not create intermediate directories, so create each level separately.",
+      "Create a new empty folder on Proton Drive. Fails if it exists or the parent is missing, unless parents=true (like mkdir -p; returns {created}).",
     annotations: { destructiveHint: false },
     inputSchema: {
       type: "object",
@@ -427,6 +427,10 @@ const TOOLS = [
         path: {
           type: "string",
           description: "Absolute remote path of the new folder, e.g. /my-files/NewFolder.",
+        },
+        parents: {
+          type: "boolean",
+          description: "Also create missing parents.",
         },
       },
       required: ["path"],
@@ -1985,6 +1989,26 @@ export async function main(options: MainOptions = {}) {
 
         case "drive_mkdir": {
           const mkdirPath = validateRemotePath(a.path);
+          if (a.parents === true) {
+            const folders = await drive.missingFolders(mkdirPath);
+            if (folders.length === 0) return ok({ message: `Folder already exists: ${mkdirPath}`, created: [] });
+            const outside = remoteRoots && folders.find((f) => !pathInRoots(f, remoteRoots));
+            if (outside) return refuse("roots", `drive_mkdir refused: it would create ${showValue(outside)}, which is outside PROTON_DRIVE_REMOTE_ROOTS. Nothing was created.`);
+            const claim: Claim = { paths: folders };
+            await notBusy(claim);
+            const refused = await requireApproval(
+              { tool: name, effect: effectFor("reversible", folders), fields: { path: mkdirPath, folders } },
+              gateNeeded(false, {}, { resultingPaths: folders }),
+            );
+            if (refused) return refused;
+            return await withTrashLock(claim, async () => {
+              // What is created must be within what was shown: a parent may have gone while the question was open.
+              const now = await drive.missingFolders(mkdirPath);
+              if (now.some((f) => !folders.includes(f))) return refuse("approval_changed", "drive_mkdir not applied. Nothing was created: more folders are missing now than when it was checked. Call drive_mkdir again.");
+              await drive.createFolders(now);
+              return ok({ message: now.length ? `Folders created: ${now.join(", ")}` : `Folder already exists: ${mkdirPath}`, created: now });
+            });
+          }
           const denied = await requireApproval(
             { tool: name, effect: effectFor("reversible", [mkdirPath]), fields: { path: mkdirPath } },
             gateNeeded(false, {}, { resultingPaths: [mkdirPath] }),
@@ -2051,7 +2075,7 @@ export async function main(options: MainOptions = {}) {
               return addToResult(handleError(err), kept());
             }
             if (uploadResult.failed > 0) {
-              return fail(`Upload completed with ${uploadResult.failed} failed file(s). uploaded=${uploadResult.uploaded} skipped=${uploadResult.skipped}${kept()}`);
+              return fail(`Upload completed with ${uploadResult.failed} failed file(s). uploaded=${uploadResult.uploaded} skipped=${uploadResult.skipped}. ${uploadResult.remotePathsNote}${kept()}`);
             }
             return ok({ ...uploadResult, ...uploadExtra });
           };
