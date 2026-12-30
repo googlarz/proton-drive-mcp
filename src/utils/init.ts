@@ -3,7 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildNpxEntry, planNpxEntry, resolveBinary, resolveDriveCli, writeEntry, SERVER_KEY } from "./claudeConfig.js";
 import { formatDoctor, type Check } from "./doctor.js";
-import { findDriveCli } from "./subprocess.js";
+import { findDriveCli, signInCommand } from "./subprocess.js";
 
 const DOWNLOAD_URL = "https://proton.me/download/drive/cli/index.html";
 // Directories Claude Desktop (a GUI app) can be expected to find `npx` in.
@@ -49,7 +49,7 @@ function nextStep(checks: Check[]): string {
   const first = failed.find((c) => c.id === "cli") ?? failed[0]!;
   const again = "then re-run `npx -y proton-drive-mcp init`";
   if (first.id === "cli") return `Install the official Proton Drive CLI from ${DOWNLOAD_URL} (or set PROTON_DRIVE_BIN to its absolute path), run \`proton-drive auth login\`, ${again}.`;
-  if (first.id === "auth" && first.message === "Not authenticated") return `Run \`proton-drive auth login\`, ${again}.`;
+  if (first.id === "auth" && first.message === "Not authenticated") return `Run \`${signInCommand()}\`, ${again}.`;
   return `${first.hint ?? first.message} (${first.id}), ${again}.`;
 }
 
@@ -125,6 +125,9 @@ export async function runInit(opts: InitOptions): Promise<InitResult> {
     } else if (!write) {
       lines.push(`Dry run: nothing changed.${plan.state === "different" ? " An existing proton-drive-mcp entry would be replaced." : ""}${kept}${extra} Re-run with --write to apply (timestamped backup first; other servers are never touched).`);
       json["claudeDesktop"] = { ...(json["claudeDesktop"] as object), action: "dry-run" };
+    } else if (!doctorOk) {
+      lines.push("Nothing was written to your Claude Desktop config: fix the failed check above first.");
+      json["claudeDesktop"] = { ...(json["claudeDesktop"] as object), action: "blocked" };
     } else {
       const backup = writeEntry(configPath, plan.entry);
       lines.push(`Wrote ${SERVER_KEY} to ${configPath}${backup ? ` (backup: ${backup})` : ""}.${kept}${extra}`, "Fully quit and restart Claude Desktop for the change to take effect.");

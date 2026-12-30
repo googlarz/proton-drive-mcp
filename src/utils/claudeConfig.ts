@@ -79,12 +79,13 @@ export function buildEntry(cliPath: string, syncPath?: string): McpEntry {
  * What `setup-claude-desktop` writes over an existing entry: it manages command, args, PROTON_DRIVE_BIN and, when given,
  * PROTON_DRIVE_SYNC_PATH. Every other env key (mode, roots, approval, audit log, ...) and field survives.
  */
-export function planPinnedEntry(file: string, fresh: McpEntry): { entry: McpEntry; preservedEnvKeys: string[]; preservedFields: string[] } {
-  const none = { entry: fresh, preservedEnvKeys: [], preservedFields: [] };
+export function planPinnedEntry(file: string, fresh: McpEntry): { entry: McpEntry; preservedEnvKeys: string[]; preservedFields: string[]; otherKeys: string[] } {
+  const none = { entry: fresh, preservedEnvKeys: [], preservedFields: [], otherKeys: [] as string[] };
   if (!existsSync(file)) return none;
   const servers = parseConfig(file)["mcpServers"] as Record<string, unknown> | undefined;
+  const otherKeys = otherOwnKeys(servers ?? {});
   const current = servers?.[SERVER_KEY];
-  if (current === undefined) return none;
+  if (current === undefined) return { ...none, otherKeys };
   if (!current || typeof current !== "object" || Array.isArray(current)) {
     throw new Error(`mcpServers["${SERVER_KEY}"] in ${file} is not an object; refusing to modify it.`);
   }
@@ -94,6 +95,7 @@ export function planPinnedEntry(file: string, fresh: McpEntry): { entry: McpEntr
     entry: { ...cur, command: fresh.command, args: fresh.args, env: { ...curEnv, ...fresh.env } } as McpEntry,
     preservedEnvKeys: Object.keys(curEnv).filter((k) => !(k in fresh.env)),
     preservedFields: Object.keys(cur).filter((k) => !["command", "args", "env"].includes(k)),
+    otherKeys,
   };
 }
 
@@ -129,12 +131,17 @@ const PACKAGE_DIR = /(^|[\\/])proton-drive-mcp[\\/]dist[\\/]/;
 export function looksLikeOurServer(entry: unknown): boolean {
   const e = entry as { command?: unknown; args?: unknown } | null;
   if (typeof e?.command === "string" && basename(e.command) === SERVER_KEY) return true;
-  return Array.isArray(e?.args) && e.args.some((x) => typeof x === "string" && (PACKAGE_SPEC.test(x) || PACKAGE_DIR.test(x)));
+  return Array.isArray(e?.args) && e.args.some((x) => typeof x === "string" && (PACKAGE_SPEC.test(x) || PACKAGE_DIR.test(x) || x === serverEntryPath()));
 }
 
 /** The key our server is registered under: "proton-drive-mcp" if present, else the first entry that looks like it. */
 export function findOwnServerKey(servers: Record<string, unknown>): string | undefined {
   return SERVER_KEY in servers ? SERVER_KEY : Object.keys(servers).find((k) => looksLikeOurServer(servers[k]));
+}
+
+/** Keys other than the canonical one under which this package is already registered: both setup commands refuse to add a second copy. */
+function otherOwnKeys(servers: Record<string, unknown>): string[] {
+  return Object.keys(servers).filter((k) => k !== SERVER_KEY && looksLikeOurServer(servers[k]));
 }
 
 export interface NpxPlan {
@@ -169,7 +176,7 @@ export function planNpxEntry(file: string, cliPath: string): NpxPlan {
     throw new Error(`"mcpServers" in ${file} is not an object; refusing to modify it.`);
   }
   const all = (servers ?? {}) as Record<string, unknown>;
-  const otherKeys = Object.keys(all).filter((k) => k !== SERVER_KEY && looksLikeOurServer(all[k]));
+  const otherKeys = otherOwnKeys(all);
   const current = all[SERVER_KEY];
   if (current === undefined) return { ...base, state: otherKeys.length ? "other-key" : "absent", otherKeys };
   if (!current || typeof current !== "object" || Array.isArray(current)) {

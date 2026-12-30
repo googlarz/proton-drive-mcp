@@ -107,6 +107,9 @@ export interface PublicLink {
   role?: ShareRole;
   expirationTime?: string;
   warning?: string;
+  /** The CLI returned no link URL: nothing proves the link was set. */
+  outcomeUnverified?: true;
+  note?: string;
 }
 
 /** A transfer whose CLI output shape was not recognised: no counts are known. */

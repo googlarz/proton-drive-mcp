@@ -74,6 +74,8 @@ const CODE_RE = /^[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{4}-[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{4
 const FILE_RE = /^([ABCDEFGHJKMNPQRSTUVWXYZ2-9]{4}-[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{4})\.json$/;
 const MAX_FILE_BYTES = 1_000_000;
 export const MAX_SUMMARY_CHARS = 100_000;
+/** A refusal whose message is safe to show the model and tells the user what to do. */
+export class ApprovalStoreRefusal extends Error {}
 const CONSUMED_KEEP_MS = 24 * 3_600_000;
 
 /** PROTON_DRIVE_APPROVAL_DIR, else next to the index dir (see indexDir in services/walkIndex.ts). */
@@ -215,7 +217,7 @@ export function createApprovalStore(opts: ApprovalStoreOptions): ApprovalStore {
       if (!tool || typeof tool !== "string" || !opHash || typeof opHash !== "string" || typeof summary !== "string") {
         throw new Error("approval request needs tool, opHash and summary strings");
       }
-      if (summary.length > MAX_SUMMARY_CHARS) throw new Error("approval summary is too long");
+      if (summary.length > MAX_SUMMARY_CHARS) throw new ApprovalStoreRefusal("the request is too long to record for approval in full; ask for fewer items at a time");
       ready();
       const t = now();
       purge(t);
@@ -228,7 +230,7 @@ export function createApprovalStore(opts: ApprovalStoreOptions): ApprovalStore {
       }
       const pending = readAll("pending").filter((r) => r.expiresAt > t).length;
       if (pending >= maxPending) {
-        throw new Error(
+        throw new ApprovalStoreRefusal(
           `too many pending approvals (${maxPending}); deny or wait for some to expire (run: proton-drive-cli approvals)`,
         );
       }

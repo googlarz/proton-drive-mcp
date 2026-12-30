@@ -275,15 +275,20 @@ function done(message: string) {
   console.log(jsonMode ? JSON.stringify({ ok: true, message }) : message);
 }
 
+/** Exit status of a change that was sent but not confirmed: neither success (0) nor a known failure (1). */
+const EXIT_UNVERIFIED = 3;
+
 /** A change the CLI did not confirm: says so, and claims no success. */
 function unverified(message: string) {
   console.log(jsonMode ? JSON.stringify({ outcomeUnverified: true, message }) : message);
+  process.exitCode = EXIT_UNVERIFIED;
 }
 
 /** Prints a transfer summary; any failed item makes the exit status 1, so scripts do not read it as a full success. */
 function printTransfer(summary: { failed?: number; failedItems?: number; outcomeUnverified?: true }) {
   print(summary);
-  if ((summary.failed ?? summary.failedItems ?? 0) > 0) process.exitCode = 1;
+  if (summary.outcomeUnverified) process.exitCode = EXIT_UNVERIFIED;
+  else if ((summary.failed ?? summary.failedItems ?? 0) > 0) process.exitCode = 1;
 }
 
 export interface ApproveIO {
@@ -458,6 +463,11 @@ function setupClaudeDesktop() {
   }
   const fresh = buildEntry(cliPath, syncPath);
   const plan = planPinnedEntry(configPath, fresh);
+  if (plan.otherKeys.length) {
+    const names = plan.otherKeys.map((k) => `"${k}"`).join(", ");
+    console.error(`Not changed: this server is already registered under ${names} in ${configPath}. A second entry would start a second copy without that entry's restrictions (mode, roots). Keep one entry only, under the name "${SERVER_KEY}" with the settings you want, then re-run.`);
+    process.exit(1);
+  }
   // Only the values this command sets are printed: an existing entry's env can hold private values.
   const shown = JSON.stringify({ mcpServers: { [SERVER_KEY]: fresh } }, null, 2);
   const kept = [
@@ -690,7 +700,7 @@ async function run() {
         process.exit(1);
       }
       if (await drive.delete(delPath, delUid)) done(`Deleted: ${delLabel}`);
-      else unverified(`Delete of ${delLabel} was sent, but the CLI did not confirm it: the outcome is unverified. Check list-trash before relying on it or retrying.`);
+      else unverified(`Delete of ${delLabel} was sent, but the CLI did not confirm it: the outcome is unverified. Check 'trash list' before relying on it or retrying.`);
       break;
     }
 
@@ -720,8 +730,8 @@ async function run() {
         if (!rawPath || !rawEmail) { console.error("Usage: share revoke <path> <email>"); process.exit(1); }
         const revokePath = requirePath(rawPath, "share revoke <path> <email>");
         const revokeEmail = requireEmail(rawEmail);
-        await drive.shareRevoke(revokePath, revokeEmail);
-        done(`Revoked access for ${revokeEmail}.`);
+        const { publicLink } = await drive.shareRevoke(revokePath, revokeEmail);
+        done(`Revoked direct access for ${revokeEmail}.` + (publicLink ? " A public link is still active — remove it with: share remove-url <path>" : ""));
       } else if (sub === "remove-all") {
         const removeAllPath = requirePath(rest[0], "share remove-all <path> --confirm");
         if (!args.includes("--confirm")) {
@@ -765,7 +775,9 @@ async function run() {
             roleRaw = before.shareUrlRole;
           }
         }
-        print(await drive.shareSetUrl(setUrlPath, roleRaw as "viewer" | "editor", password, expiration));
+        const link = await drive.shareSetUrl(setUrlPath, roleRaw as "viewer" | "editor", password, expiration);
+        print(link);
+        if (link.outcomeUnverified) process.exitCode = EXIT_UNVERIFIED;
       } else if (sub === "remove-url") {
         const removeUrlPath = requirePath(rest[0], "share remove-url <path>");
         await drive.shareRemoveUrl(removeUrlPath);

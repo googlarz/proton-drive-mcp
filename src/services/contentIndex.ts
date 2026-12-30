@@ -1,5 +1,5 @@
 import type { DriveService } from "./drive.js";
-import { walkTree, currentAccountKey, type WalkNode } from "./walk.js";
+import { walkTree, currentAccountKey, cachedAccountKey, type WalkNode } from "./walk.js";
 import type { WalkFn } from "./analytics.js";
 import { loadDriveText, pickFormat } from "./content.js";
 import { ocrEnabled, ocrPreflight, ocrTimeoutMs, OcrDeferredError } from "./ocr.js";
@@ -125,10 +125,13 @@ function saveData(d: ContentData, key: Buffer, fingerprint: string): "ok" | "too
   return "ok";
 }
 
+const TOO_LARGE = "larger than ";
+
 const NO_KEY = (backend: string) => new ContentKeyError(`The key for the content index was not found in ${backend}, so the existing index cannot be read. Restore the key or clear the index (drive_content_index action "clear") and update again.`);
 
-async function fingerprintOf(drive: DriveService, deps: ContentDeps): Promise<string> {
-  const fp = await (deps.accountKey ?? currentAccountKey)(drive);
+/** `fresh` asks the drive now: an update must not save what it read as another account's. */
+async function fingerprintOf(drive: DriveService, deps: ContentDeps, fresh = false): Promise<string> {
+  const fp = await (deps.accountKey ?? (fresh ? currentAccountKey : cachedAccountKey))(drive);
   if (!fp) throw new Error("Could not identify the signed-in account, so the content index cannot be bound to it safely.");
   return fp;
 }
@@ -155,20 +158,26 @@ export function clearContentIndex(deps: ContentDeps = {}, drive?: DriveService) 
     let acct: string | undefined;
     try { acct = readSealedAccount(contentIndexMaxBytes())?.toString("hex").slice(0, 32); } catch { /* unreadable header: account unknown */ }
     if (!acct && drive) { try { acct = accountId(await fingerprintOf(drive, deps)); } catch { /* not signed in */ } }
+    const present = lstatSync(path, { throwIfNoEntry: false }) !== undefined;
     const deleted = deleteContentIndex();
+    // The key stays with a file that is still there: without it the file could no longer be read or checked.
+    if (present && !deleted) {
+      return { action: "clear" as const, deleted, bytes: 0, path, keyRemoved: false, note: "The index file could not be deleted, so its key was left in place. Check the file's permissions and clear again." };
+    }
+    const gone = deleted ? "The index file was deleted" : "There was no index file";
     let keyRemoved = false;
     let note: string;
-    if (!acct) note = "The index file was deleted. Its account could not be determined, so a key in the keychain, if any, was not removed.";
+    if (!acct) note = `${gone}. Its account could not be determined, so a key in the keychain, if any, was not removed.`;
     else {
       try {
         const k = await deleteContentKey(acct, deps.keys);
         keyRemoved = k.removed;
         note = k.backend === "env"
-          ? "The index file was deleted. The key comes from PROTON_DRIVE_CONTENT_INDEX_KEY, which cannot be rotated from here: remove or change it in the server's environment yourself, otherwise old copies of the file stay readable."
-          : keyRemoved ? "The index file and its key were deleted; old copies of the file (backups) can no longer be read. The next update generates a new key."
-            : "The index file was deleted. There was no key in the keychain to remove.";
+          ? `${gone}. The key comes from PROTON_DRIVE_CONTENT_INDEX_KEY, which cannot be rotated from here: remove or change it in the server's environment yourself, otherwise old copies of the file stay readable.`
+          : keyRemoved ? `${deleted ? "The index file and its key were" : "There was no index file; its key was"} deleted; old copies of the file (backups) can no longer be read. The next update generates a new key.`
+            : `${gone}. There was no key in the keychain to remove.`;
       } catch (err) {
-        note = `The index file was deleted, but its key could not be removed: ${oneLine(err instanceof Error ? err.message : String(err))}`;
+        note = `${gone}, but its key could not be removed: ${oneLine(err instanceof Error ? err.message : String(err))}`;
       }
     }
     return { action: "clear" as const, deleted, bytes: deleted ? bytes : 0, path, keyRemoved, note };
@@ -177,7 +186,10 @@ export function clearContentIndex(deps: ContentDeps = {}, drive?: DriveService) 
 
 export async function driveContentIndex(drive: DriveService, o: ContentIndexArgs, deps: ContentDeps = {}) {
   const action = o.action ?? "update";
-  if (action === "clear") return clearContentIndex(deps, drive);
+  if (action === "clear") {
+    if (o.path !== undefined) throw new Error("action 'clear' takes no path: it deletes the whole local index, every indexed folder included. Leave path out, or use action 'update' to re-index one folder.");
+    return clearContentIndex(deps, drive);
+  }
   if (action === "status") return contentIndexStatus(drive, deps);
   return exclusive(() => updateIndex(drive, o, deps));
 }
@@ -241,7 +253,7 @@ async function updateIndex(drive: DriveService, o: ContentIndexArgs, deps: Conte
   const deadline = started + budget;
   const signal = callContext.getStore()?.signal;
 
-  const fp = await fingerprintOf(drive, deps);
+  const fp = await fingerprintOf(drive, deps, true);
   // An existing file means a key was generated for it: if the keychain no longer has it, never make a new one (that would orphan the file).
   const existing = readSealedAccount(contentIndexMaxBytes());
   if (existing && !existing.equals(accountDigest(fp))) throw new ContentIndexError(OTHER_ACCOUNT);
@@ -265,11 +277,12 @@ async function updateIndex(drive: DriveService, o: ContentIndexArgs, deps: Conte
   const stale = new Set<number>(); // replaced or vanished documents, removed in one pass at the end
   const todo: WalkNode[] = [];
   let unchanged = 0, secret = 0;
+  const fitsNow = (d: { skipped?: string }, n: WalkNode) => d.skipped?.startsWith(TOO_LARGE) === true && (n.size ?? 0) <= maxFileBytes;
   for (const n of walkedFiles) {
     if (looksSecret(root, n.path)) { secret++; const id = known.get(n.path); if (id !== undefined) stale.add(id); continue; }
     const id = known.get(n.path);
     const sig = sigOf(n);
-    if (id !== undefined && sig !== undefined && data.docs.get(id)!.sig === sig && !readableWithOcrNow(data.docs.get(id)!, n)) unchanged++;
+    if (id !== undefined && sig !== undefined && data.docs.get(id)!.sig === sig && !readableWithOcrNow(data.docs.get(id)!, n) && !fitsNow(data.docs.get(id)!, n)) unchanged++;
     else todo.push(n);
   }
   let removed = 0;
@@ -307,7 +320,7 @@ async function updateIndex(drive: DriveService, o: ContentIndexArgs, deps: Conte
     try {
       const format = pickFormat(n.path, n.mediaType ?? "");
       if (!format) return skip(UNSUPPORTED);
-      if ((n.size ?? 0) > maxFileBytes) return skip(`larger than ${maxFileBytes / 1048576} MB`);
+      if ((n.size ?? 0) > maxFileBytes) return skip(`${TOO_LARGE}${maxFileBytes / 1048576} MB`);
       const { text, ocr, ocrError } = await load(drive, n.path);
       const { tf, tokens } = termFrequencies(text);
       if (tokens === 0 && ocrError && ocrUnavailable !== undefined) { ocrSkipped++; return; } // not recorded: tried again when OCR works
@@ -338,7 +351,7 @@ async function updateIndex(drive: DriveService, o: ContentIndexArgs, deps: Conte
   if (signal?.aborted) throw new Error("cancelled");
 
   // The session can change while files are read: what was read must not be saved as the earlier account's.
-  if ((await fingerprintOf(drive, deps)) !== fp) throw new ContentIndexError("The signed-in Proton account changed during the update, so nothing was saved.");
+  if ((await fingerprintOf(drive, deps, true)) !== fp) throw new ContentIndexError("The signed-in Proton account changed during the update, so nothing was saved.");
   data.removeDocs(stale);
   const remaining = todo.length - next + deferred;
   const finished = listingComplete && remaining === 0 && failed.length === 0 && !capReached && ocrSkipped === 0;

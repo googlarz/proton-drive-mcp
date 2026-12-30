@@ -29,6 +29,7 @@ import {
   type TrashTarget,
 } from "./services/drive.js";
 import { PROMPTS, getPromptText } from "./prompts.js";
+import { fitToolTexts } from "./utils/toolText.js";
 import { isMainModule } from "./utils/isMainModule.js";
 import { checkCliAvailable, cliLaunchError, signInCommand, runDriveRaw, callContext, killAllChildren } from "./utils/subprocess.js";
 import {
@@ -51,6 +52,7 @@ import { readDriveContent } from "./services/content.js";
 import { showValue } from "./utils/text.js";
 import { sweepStaleTempDirs } from "./utils/tempSweep.js";
 import { Semaphore } from "./utils/semaphore.js";
+import { ClaimLock, itemNames, type Claim } from "./utils/claimLock.js";
 import { driveUsage, driveFindDuplicates, driveSharingAudit, driveShareExpiryReport } from "./services/analytics.js";
 import { driveRecentChanges } from "./services/changes.js";
 import { driveRefreshIndex } from "./services/refreshIndex.js";
@@ -128,6 +130,12 @@ function handleError(err: unknown): ToolResult {
   if (err instanceof DriveParseError) return failWith("error", "parse_error", `Parse error: ${err.message}`);
   if (err instanceof Error) return failWith("error", "error", truncate(err.message));
   return failWith("error", "error", `Unexpected error: ${truncate(String(err))}`);
+}
+
+/** Appends to an already built result, so its audit outcome and code stay. */
+function addToResult(r: ToolResult, more: string): ToolResult {
+  r.content[0].text += more;
+  return r;
 }
 
 // Outward-facing / destructive tools refuse to run without an explicit
@@ -1262,8 +1270,8 @@ const TOOLS = [
   {
     name: "drive_content_index",
     description:
-      "Opt-in (PROTON_DRIVE_CONTENT_INDEX=1) encrypted local full-text index of file CONTENT in the folder you name; the key is kept in the OS keychain. action 'update' (default) indexes text, markdown, .docx and text-layer .pdf files two at a time, skips secret-looking names (.env, *.pem, *.key, id_rsa, names with password/secret/credential) and files over PROTON_DRIVE_READ_MAX_BYTES, and only re-reads changed files; if partial:true, call again to continue. 'status' reports counts, size, folders and key backend; 'clear' deletes the index file and its keychain key. Changes nothing on Drive; writes one local file.",
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      "Opt-in (PROTON_DRIVE_CONTENT_INDEX=1) encrypted local full-text index of file CONTENT in the folder you name; the key is kept in the OS keychain. action 'update' (default) indexes text, markdown, .docx and text-layer .pdf files two at a time, skips secret-looking names (.env, *.pem, *.key, id_rsa, names with password/secret/credential) and files over PROTON_DRIVE_READ_MAX_BYTES, and only re-reads changed files; if partial:true, call again to continue. 'status' reports counts, size, folders and key backend; 'clear' takes no path: it deletes the whole index file (all indexed folders) and its keychain key. Changes nothing on Drive; writes one local file.",
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",
       properties: {
@@ -1603,7 +1611,10 @@ export async function main(options: MainOptions = {}) {
   // Tool texts follow the mode: model mode keeps the 1.10.1 wording and schemas, human/strict stop telling the model to pass confirmed.
   const TOOL_DEFS = buildToolDefs(apMode !== "model");
   const tierDefs = tier === "core" ? TOOL_DEFS.filter((t) => CORE_TOOL_NAMES.has(t.name)) : TOOL_DEFS;
-  const activeDefs = mode === "readonly" ? tierDefs.filter((t) => !MUTATING_TOOL_NAMES.has(t.name)) : tierDefs;
+  const modeDefs = mode === "readonly" ? tierDefs.filter((t) => !MUTATING_TOOL_NAMES.has(t.name)) : tierDefs;
+  const activeDefs = fitToolTexts(modeDefs, { readonly: mode === "readonly", humanApproval: apMode !== "model", undoOff: !undoEnabled() });
+  // With roots set, tools that cannot be limited to a root are not advertised; a call to one is still refused with the reason.
+  const listedDefs = remoteRoots ? activeDefs.filter((t) => !ROOT_UNSCOPED_TOOL_NAMES.has(t.name)) : activeDefs;
   const withinRoots = (path: string) => !remoteRoots || pathInRoots(path, remoteRoots);
 
   // A looping model must not be able to spam the human: after this many declined/cancelled
@@ -1673,25 +1684,53 @@ export async function main(options: MainOptions = {}) {
     catch (err) { logger.warn(`undo journal unusable (${err instanceof Error ? err.message : String(err)}): changes will run without an undo record until this is fixed.`); }
   }
   const applyLock = new Semaphore(1);
-  // Whatever changes the trash runs under this lock, and drive_empty_trash holds it from its last listing to the delete: nothing this
-  // server does can put an unlisted item into the trash in between. Never held while a person is being asked.
-  const trashLock = new Semaphore(1);
+  // Whatever changes the trash claims what it touches here. drive_empty_trash claims everything and holds it from its last listing
+  // to the delete, so nothing this server does can put an unlisted item into the trash in between; the others, a replacing upload
+  // included, only wait for changes to the same items. Never held while a person is being asked.
+  const trashLock = new ClaimLock();
   // A bounded wait: a caller behind a long replacing upload is told so instead of queuing until its client gives up.
   const trashWaitMs = () => {
     const v = Number(process.env.PROTON_DRIVE_TRASH_WAIT_MS ?? 30_000);
     return Number.isFinite(v) && v >= 0 ? v : 30_000;
   };
-  const withTrashLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+  const withTrashLock = async <T>(claim: Claim, fn: () => Promise<T>): Promise<T> => {
     const signal = callContext.getStore()?.signal;
     const waited = AbortSignal.timeout(trashWaitMs());
     let release: () => void;
     try {
-      release = await trashLock.acquire(signal ? AbortSignal.any([signal, waited]) : waited);
+      release = await trashLock.acquire(claim, signal ? AbortSignal.any([signal, waited]) : waited);
     } catch (err) {
       if (!waited.aborted || signal?.aborted) throw err;
-      throw new TrashBusyError("Not run: another change that involves the trash (for example a replacing upload, or emptying the trash) is still in progress. Nothing was changed. Try again when it has finished.");
+      throw new TrashBusyError("Not run: another change to the same items or to the trash (for example a replacing upload, or emptying the trash) is still in progress. Nothing was changed. Try again when it has finished.");
     }
     try { return await fn(); } finally { release(); }
+  };
+  /** Refuses a busy call before anyone is asked; the claim is taken again for the change itself. */
+  const notBusy = (claim: Claim) => withTrashLock(claim, async () => {});
+  const trashing = (paths: string[]): Claim => ({ paths, adds: itemNames(paths) });
+  // The CLI restores by name, so an item whose name is shared in this batch or already in the trash cannot be restored from
+  // here (the undo record says the same, see beginBatch). Counted before the question so the human knows. 0 when the trash cannot be listed.
+  const trashListing = () => drive.listTrash().catch((err) => {
+    logger.warn(`The trash could not be listed to check for same-named items: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  });
+  const manualRestoreCount = async (paths: string[], trash?: Awaited<ReturnType<typeof trashListing>>): Promise<number> => {
+    const names = itemNames(paths.filter((p) => !p.startsWith("/photos/")));
+    if (names.length === 0) return 0;
+    const seen = new Map<string, number>((trash ?? await trashListing() ?? []).map((t) => [t.name, 1]));
+    for (const n of names) seen.set(n, (seen.get(n) ?? 0) + 1);
+    return names.filter((n) => (seen.get(n) ?? 0) > 1).length;
+  };
+  const manualLine = (n: number) => (n ? `\n${n} of them cannot be restored from here (same name as another item in the trash or in this batch): only the Proton Drive web or desktop app can restore those.` : "");
+  const manualNote = (n: number) => (n ? { manualRestoreOnly: n, manualRestoreNote: manualLine(n).trim() } : {});
+  /** A batched change that failed part way: says what was verified and how to undo it, keeping the error's own class. */
+  const unfinished = async (err: unknown, batch: Awaited<ReturnType<typeof beginBatch>>, total: number, where: string): Promise<ToolResult> => {
+    const kept = await batch.settleAfterError();
+    const undoId = batch.report().undoId;
+    const code = undoId && kept?.length !== 0 ? ` (undo code ${undoId})` : "";
+    return addToResult(handleError(err), kept === undefined
+      ? ` Which items changed could not be checked${code}.`
+      : ` ${kept.length} of ${total} item(s) verified ${where}${code}.`);
   };
   // Opened on every use: a journal belongs to one account, and the signed-in one can change (logout, or another process).
   const getJournal = (): Promise<JournalOpen> => openUndoJournal(drive, process.env);
@@ -1735,7 +1774,7 @@ export async function main(options: MainOptions = {}) {
   });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: activeDefs.map((t) => ({
+    tools: listedDefs.map((t) => ({
       name: t.name,
       description: t.description,
       inputSchema: t.inputSchema,
@@ -1746,7 +1785,7 @@ export async function main(options: MainOptions = {}) {
   }));
 
   // A prompt is offered only when every tool it tells the model to call is in the active tier.
-  const activeToolNames = new Set(activeDefs.map((t) => t.name));
+  const activeToolNames = new Set(listedDefs.map((t) => t.name));
   const activePrompts = PROMPTS.filter((p) => p.requires.every((r) => activeToolNames.has(r)));
 
   server.setRequestHandler(ListPromptsRequestSchema, async () => ({
@@ -1757,7 +1796,7 @@ export async function main(options: MainOptions = {}) {
     const { name, arguments: args = {} } = req.params;
     let text: string | undefined;
     try {
-      text = activePrompts.some((p) => p.name === name) ? getPromptText(name, args) : undefined;
+      text = activePrompts.some((p) => p.name === name) ? getPromptText(name, args, { undoOff: !undoEnabled() }) : undefined;
     } catch (err) {
       throw new McpError(ErrorCode.InvalidParams, err instanceof Error ? err.message : String(err));
     }
@@ -1819,7 +1858,7 @@ export async function main(options: MainOptions = {}) {
 
     const def = TOOL_DEFS.find((t) => t.name === name);
     // A client may remember a name from a fuller tools/list; refuse before any CLI call.
-    if (def && !activeDefs.includes(def)) {
+    if (def && !modeDefs.includes(def)) {
       if (mode === "readonly" && MUTATING_TOOL_NAMES.has(name)) {
         return refuse("readonly", `Tool ${name} changes Drive or the account and is not available in readonly mode. Set PROTON_DRIVE_MODE=full and restart the server to use it.`);
       }
@@ -1981,6 +2020,9 @@ export async function main(options: MainOptions = {}) {
             return refuse("snapshot", `drive_upload refused: replacing a folder is not versioned and PROTON_DRIVE_SNAPSHOT_BEFORE_OVERWRITE is on. Nothing was uploaded. Use 'merge', 'rename' or 'skip' instead, or turn snapshots off.`);
           }
           const uploadTarget = joinRemote(uploadRemote, basename(uploadLocal));
+          // 'replace' trashes what is there. A folder can replace items whose names are not known here.
+          const uploadClaim: Claim = { paths: [uploadTarget], adds: statSync(uploadLocal, { throwIfNoEntry: false })?.isDirectory() ? "any" : [basename(uploadLocal)] };
+          if (replacing) await notBusy(uploadClaim);
           const uploadDenied = await requireApproval(
             {
               tool: name,
@@ -1990,26 +2032,30 @@ export async function main(options: MainOptions = {}) {
             gateNeeded(overwrites, { fileConflictStrategy: fcs, folderConflictStrategy: dcs2 }, { resultingPaths: [uploadRemote, uploadTarget] }),
           );
           if (uploadDenied) return uploadDenied;
-          if (snapshotUpload && fcs === "replace") {
-            try {
-              const snap = await snapshotBeforeOverwrite(drive, uploadTarget, withinRoots);
-              if (snap.snapshot) uploadExtra.snapshot = snap.snapshot;
-            } catch (err) {
-              return refuse("snapshot", `drive_upload refused: could not snapshot ${showValue(uploadTarget)} before replacing it (${truncate(err instanceof Error ? err.message : String(err), 200)}). Nothing was uploaded.`);
+          // Snapshot and upload are one step: nothing else touches the target between the copy and the overwrite.
+          const runUpload = async (): Promise<ToolResult> => {
+            if (snapshotUpload && fcs === "replace") {
+              try {
+                const snap = await snapshotBeforeOverwrite(drive, uploadTarget, withinRoots);
+                if (snap.snapshot) uploadExtra.snapshot = snap.snapshot;
+              } catch (err) {
+                return refuse("snapshot", `drive_upload refused: could not snapshot ${showValue(uploadTarget)} before replacing it (${truncate(err instanceof Error ? err.message : String(err), 200)}). Nothing was uploaded.`);
+              }
             }
-          }
-          const runUpload = () => drive.upload(
-            uploadLocal,
-            uploadRemote,
-            fcs as FileConflictStrategy,
-            dcs2 as FolderConflictStrategy,
-            skipThumbnails
-          );
-          const uploadResult = await (replacing ? withTrashLock(runUpload) : runUpload()); // 'replace' trashes the existing item
-          if (uploadResult.failed > 0) {
-            return fail(`Upload completed with ${uploadResult.failed} failed file(s). uploaded=${uploadResult.uploaded} skipped=${uploadResult.skipped}`);
-          }
-          return ok({ ...uploadResult, ...uploadExtra });
+            const kept = () => (uploadExtra.snapshot ? ` A snapshot of the previous version was saved at ${uploadExtra.snapshot}.` : "");
+            let uploadResult;
+            try {
+              uploadResult = await drive.upload(uploadLocal, uploadRemote, fcs as FileConflictStrategy, dcs2 as FolderConflictStrategy, skipThumbnails);
+            } catch (err) {
+              if (!uploadExtra.snapshot) throw err;
+              return addToResult(handleError(err), kept());
+            }
+            if (uploadResult.failed > 0) {
+              return fail(`Upload completed with ${uploadResult.failed} failed file(s). uploaded=${uploadResult.uploaded} skipped=${uploadResult.skipped}${kept()}`);
+            }
+            return ok({ ...uploadResult, ...uploadExtra });
+          };
+          return await (replacing ? withTrashLock(uploadClaim, runUpload) : runUpload());
         }
 
         case "drive_download": {
@@ -2086,6 +2132,8 @@ export async function main(options: MainOptions = {}) {
           // Model mode does not guarantee this: confirmed=true, or a question the client asked before this call, is not tied to
           // an item, so a call by path deletes whatever single item is listed there when it runs.
           const bound: Record<string, FieldValue> = apMode !== "model" && seen ? { itemDigest: digest(canonical([seen.target, seen.uid])) } : {};
+          const deleteClaim: Claim = { uses: seen ? itemNames([seen.target]) : "any" };
+          await notBusy(deleteClaim);
           const denied = await requireApproval({
             tool: name, effect: "irreversible", fields: { ...fieldsOf({ path: deletePath, uid: deleteUid }), ...bound },
             ...(apMode !== "model" && deleteUid && !deletePath && seen ? { display: { item: seen.target } } : {}),
@@ -2093,7 +2141,7 @@ export async function main(options: MainOptions = {}) {
           if (denied) return denied;
           // Checked again: the trash may have changed while the question was open.
           let confirmed = false;
-          const changed = await withTrashLock(async () => {
+          const changed = await withTrashLock(deleteClaim, async () => {
             const now = await drive.resolveDeleteTarget(deletePath, deleteUid);
             if (seen && (now.target !== seen.target || now.uid !== seen.uid)) return true;
             confirmed = await drive.deleteResolved(now.target);
@@ -2215,15 +2263,16 @@ export async function main(options: MainOptions = {}) {
           const revokePath = validateRemotePath(a.path);
           const denied = await requireApproval({ tool: name, effect: "outward", fields: { path: revokePath, email: revokeEmail } }, true);
           if (denied) return denied;
-          await drive.shareRevoke(revokePath, revokeEmail);
-          return ok({ message: `Revoked access for ${revokeEmail}.` });
+          const { publicLink } = await drive.shareRevoke(revokePath, revokeEmail);
+          return ok({ message: `Revoked direct access for ${revokeEmail}.${publicLink ? " A public link is still active, so anyone who has it can still open the item." : ""}`, publicLink });
         }
 
         case "drive_trash": {
           const trashPath = validateRemotePath(a.path);
+          await notBusy(trashing([trashPath]));
           const denied = await requireApproval({ tool: name, effect: trashEffect([trashPath]), fields: { path: trashPath } }, gateNeeded(false, {}, { sourcePaths: [trashPath] }));
           if (denied) return denied;
-          return await withTrashLock(async () => {
+          return await withTrashLock(trashing([trashPath]), async () => {
             const trashBatch = await beginBatch(drive, await getJournal(), { tool: name, kind: "trash", paths: [trashPath] });
             try { await drive.trash(trashPath); } catch (err) { await trashBatch.settleAfterError(); throw err; }
             trashBatch.complete();
@@ -2253,58 +2302,69 @@ export async function main(options: MainOptions = {}) {
             return ok({ applied: false, ...movePlan, next: movePlan.problems.length ? "Fix problems first." : applyNext });
           }
           if (movePlan.problems.length) return fail(`drive_bulk_move not applied, nothing moved: ${JSON.stringify(movePlan.problems)}`);
+          const movedTo = resultingPaths(name, { sources, destinationFolder: destFolder });
+          const moveClaim: Claim = { paths: [...sources, ...movedTo] };
+          await notBusy(moveClaim);
+          const moveIds = canonical(planIdentity(moveListing, sources, destFolder));
           if (apMode === "model") {
             const no = canElicit() ? modelAnswer(name, await askApproval(bulkPrompt("drive_bulk_move", "Move", sources, destFolder))) : undefined;
             if (no) return no;
           } else {
-            const movedTo = resultingPaths(name, { sources, destinationFolder: destFolder });
-            const moveIds = canonical(planIdentity(moveListing, sources, destFolder));
             const denied = await requireApproval({
               tool: name, effect: effectFor("reversible", [...sources, ...movedTo]),
               fields: { destinationFolder: destFolder, moves: movePlan.plan.map((p) => `${p.source} -> ${p.destination}`), identityDigest: digest(moveIds) },
             }, true);
             if (denied) return denied;
-            // The human approved this exact plan: apply it only if Drive still gives the same one.
-            const againListing = await loadListing(drive, foldersToList(sources, destFolder));
-            const again = planBulkMove(sources, destFolder, againListing);
-            if (canonical(again) !== canonical(movePlan) || canonical(planIdentity(againListing, sources, destFolder)) !== moveIds) {
-              return refuse("approval_changed", "drive_bulk_move not applied, nothing moved: Drive changed after the user approved the plan. Run the plan again and ask for approval again.");
-            }
           }
-          const movedMap = new Map(movePlan.plan.map((p) => [p.source, p.destination as string]));
-          const moveBatch = await beginBatch(drive, await getJournal(), { tool: name, kind: "move", paths: sources, to: (from) => movedMap.get(from) ?? from });
-          try { await drive.bulkMove(sources, destFolder); }
-          catch (err) { await moveBatch.settleAfterError(); throw err; }
-          finally { invalidatePaths([destFolder, ...sources]); }
-          moveBatch.complete();
-          return ok({ applied: true, moved: movePlan.plan.length, plan: movePlan.plan, ...moveBatch.report() });
+          return await withTrashLock(moveClaim, async () => {
+            // The human approved this exact plan: apply it only if Drive still gives the same one.
+            if (apMode !== "model") {
+              const againListing = await loadListing(drive, foldersToList(sources, destFolder));
+              const again = planBulkMove(sources, destFolder, againListing);
+              if (canonical(again) !== canonical(movePlan) || canonical(planIdentity(againListing, sources, destFolder)) !== moveIds) {
+                return refuse("approval_changed", "drive_bulk_move not applied, nothing moved: Drive changed after the user approved the plan. Run the plan again and ask for approval again.");
+              }
+            }
+            const movedMap = new Map(movePlan.plan.map((p) => [p.source, p.destination as string]));
+            const moveBatch = await beginBatch(drive, await getJournal(), { tool: name, kind: "move", paths: sources, to: (from) => movedMap.get(from) ?? from });
+            try { await drive.bulkMove(sources, destFolder); }
+            catch (err) { return await unfinished(err, moveBatch, sources.length, "at the destination"); }
+            finally { invalidatePaths([destFolder, ...sources]); }
+            moveBatch.complete();
+            return ok({ applied: true, moved: movePlan.plan.length, plan: movePlan.plan, ...moveBatch.report() });
+          });
         }
 
         case "drive_bulk_trash": {
           const trashPaths = validateRemotePathList(a.paths, "paths");
-          const trashListing = await loadListing(drive, foldersToList(trashPaths));
-          const trashPlan = planBulkTrash(trashPaths, trashListing);
+          const folderListing = await loadListing(drive, foldersToList(trashPaths));
+          const trashPlan = planBulkTrash(trashPaths, folderListing);
+          const manual = trashPlan.problems.length ? 0 : await manualRestoreCount(trashPaths);
           if (a.confirmed !== true) {
-            return ok({ applied: false, ...trashPlan, next: trashPlan.problems.length ? "Fix problems first." : applyNext });
+            return ok({ applied: false, ...trashPlan, ...manualNote(manual), next: trashPlan.problems.length ? "Fix problems first." : applyNext });
           }
           if (trashPlan.problems.length) return fail(`drive_bulk_trash not applied, nothing trashed: ${JSON.stringify(trashPlan.problems)}`);
+          await notBusy(trashing(trashPaths));
+          const trashIds = canonical(planIdentity(folderListing, trashPaths));
           if (apMode === "model") {
-            const no = canElicit() ? modelAnswer(name, await askApproval(bulkPrompt("drive_bulk_trash", "Trash", trashPaths))) : undefined;
+            const no = canElicit() ? modelAnswer(name, await askApproval(bulkPrompt("drive_bulk_trash", "Trash", trashPaths) + manualLine(manual))) : undefined;
             if (no) return no;
           } else {
-            const trashIds = canonical(planIdentity(trashListing, trashPaths));
-            const denied = await requireApproval({ tool: name, effect: trashEffect(trashPaths), fields: { paths: trashPlan.plan.map((p) => p.source), identityDigest: digest(trashIds) } }, true);
+            const denied = await requireApproval({ tool: name, effect: trashEffect(trashPaths), fields: { paths: trashPlan.plan.map((p) => p.source), identityDigest: digest(trashIds), ...(manual ? { manualRestoreOnly: manual } : {}) } }, true);
             if (denied) return denied;
-            const againListing = await loadListing(drive, foldersToList(trashPaths));
-            const again = planBulkTrash(trashPaths, againListing);
-            if (canonical(again) !== canonical(trashPlan) || canonical(planIdentity(againListing, trashPaths)) !== trashIds) {
-              return refuse("approval_changed", "drive_bulk_trash not applied, nothing trashed: Drive changed after the user approved the plan. Run the plan again and ask for approval again.");
-            }
           }
-          return await withTrashLock(async () => {
-            const bulkBatch = await beginBatch(drive, await getJournal(), { tool: name, kind: "trash", paths: trashPaths, checkTrash: true });
+          return await withTrashLock(trashing(trashPaths), async () => {
+            const trash = apMode === "model" ? undefined : await trashListing();
+            if (apMode !== "model") {
+              const againListing = await loadListing(drive, foldersToList(trashPaths));
+              const again = planBulkTrash(trashPaths, againListing);
+              if (canonical(again) !== canonical(trashPlan) || canonical(planIdentity(againListing, trashPaths)) !== trashIds || await manualRestoreCount(trashPaths, trash) !== manual) {
+                return refuse("approval_changed", "drive_bulk_trash not applied, nothing trashed: Drive changed after the user approved the plan. Run the plan again and ask for approval again.");
+              }
+            }
+            const bulkBatch = await beginBatch(drive, await getJournal(), { tool: name, kind: "trash", paths: trashPaths, checkTrash: true, trash });
             try { await drive.bulkTrash(trashPaths); }
-            catch (err) { await bulkBatch.settleAfterError(); throw err; }
+            catch (err) { return await unfinished(err, bulkBatch, trashPaths.length, "in the trash"); }
             bulkBatch.complete();
             return ok({ applied: true, trashed: trashPlan.plan.length, plan: trashPlan.plan, ...bulkBatch.report() });
           });
@@ -2324,27 +2384,35 @@ export async function main(options: MainOptions = {}) {
             path: cleanupPath, fixes, verified: run.verified, counts: cleanupPlan.counts, bytes: cleanupPlan.bytes,
             samples: planSamples(cleanupPlan, 10), skipped: cleanupPlan.skipped, remaining: cleanupPlan.remaining,
           };
+          const manual = await manualRestoreCount(cleanupPlan.items.map((i) => i.path));
           const more = cleanupPlan.remaining > 0 ? ` ${cleanupPlan.remaining} more item(s) are left for a later call.` : "";
           if (cleanupPlan.items.length === 0) return ok({ applied: false, ...planView, next: "Nothing to clean up under this path." });
-          if (a.confirmed !== true) return ok({ applied: false, ...planView, next: applyNext + more });
+          if (a.confirmed !== true) return ok({ applied: false, ...planView, ...manualNote(manual), next: applyNext + more });
           const cleanupPaths = cleanupPlan.items.map((i) => i.path);
+          // The copy each duplicate keeps is claimed too: replacing or trashing it meanwhile would leave no copy.
+          const keptPaths = cleanupPlan.items.flatMap((i) => (i.keeps === undefined ? [] : [i.keeps]));
+          const cleanupClaim: Claim = { paths: [...cleanupPaths, ...keptPaths], adds: itemNames(cleanupPaths) };
+          await notBusy(cleanupClaim);
           if (apMode === "model") {
-            const no = canElicit() ? modelAnswer(name, await askApproval(bulkPrompt("drive_cleanup", "Trash", cleanupPaths))) : undefined;
+            const no = canElicit() ? modelAnswer(name, await askApproval(bulkPrompt("drive_cleanup", "Trash", cleanupPaths) + manualLine(manual))) : undefined;
             if (no) return no;
           } else {
             // Without a working undo record the dialog must not promise "can be undone".
             const cleanupEffect = (await getJournal()).journal ? "reversible" : "reversible-no-undo";
-            const denied = await requireApproval({ tool: name, effect: cleanupEffect, fields: { path: cleanupPath, fixes, ...summarizeForDialog(cleanupPlan), planDigest: planFingerprint(cleanupPlan) } }, true);
+            const denied = await requireApproval({ tool: name, effect: cleanupEffect, fields: { path: cleanupPath, fixes, ...summarizeForDialog(cleanupPlan), planDigest: planFingerprint(cleanupPlan), ...(manual ? { manualRestoreOnly: manual } : {}) } }, true);
             if (denied) return denied;
-            // The human approved this exact list: apply it only if a fresh scan gives the same one.
-            const again = await computeCleanupPlan(drive, { path: cleanupPath, fixes, verify, hashMemo }); // a fresh walk; verified files are not downloaded again
-            if ("refusal" in again || planFingerprint(again.plan) !== planFingerprint(cleanupPlan)) {
-              return refuse("approval_changed", "drive_cleanup not applied, nothing trashed: Drive changed after the user approved the list. Run the plan again and ask for approval again.");
-            }
           }
           const cleanupKnown = new Map(cleanupPlan.items.map((i) => [i.path, { uid: i.uid, parentUid: i.parentUid, name: i.name, size: i.kind === "duplicate" ? i.size : undefined }]));
-          return await withTrashLock(async () => {
-            const cleanupBatch = await beginBatch(drive, await getJournal(), { tool: name, kind: "trash", paths: cleanupPaths, known: cleanupKnown, checkTrash: true, reportOff: true });
+          return await withTrashLock(cleanupClaim, async () => {
+            // The human approved this exact list: apply it only if a fresh scan gives the same one.
+            const trash = apMode === "model" ? undefined : await trashListing();
+            if (apMode !== "model") {
+              const again = await computeCleanupPlan(drive, { path: cleanupPath, fixes, verify, hashMemo }); // a fresh walk; verified files are not downloaded again
+              if ("refusal" in again || planFingerprint(again.plan) !== planFingerprint(cleanupPlan) || await manualRestoreCount(cleanupPaths, trash) !== manual) {
+                return refuse("approval_changed", "drive_cleanup not applied, nothing trashed: Drive changed after the user approved the list. Run the plan again and ask for approval again.");
+              }
+            }
+            const cleanupBatch = await beginBatch(drive, await getJournal(), { tool: name, kind: "trash", paths: cleanupPaths, known: cleanupKnown, checkTrash: true, reportOff: true, trash });
             try {
               await drive.bulkTrash(cleanupPaths);
             } catch (err) {
@@ -2393,6 +2461,8 @@ export async function main(options: MainOptions = {}) {
                   : apMode === "model" ? "Get user approval, then call drive_undo with action 'apply' and this id." : "Call drive_undo with action 'apply' and this id; the server asks the user to approve the exact list itself.",
               });
             }
+            const undoClaim: Claim = { paths: undoPlan.touches, uses: itemNames(undoPlan.restore), adds: [] };
+            await notBusy(undoClaim);
             // Nothing to change on Drive, but items already back where they were: the engine only has to close the record.
             const reconcileOnly = undoPlan.restore.length + undoPlan.moveBack.length === 0;
             if (reconcileOnly && !undoPlan.items.some((i) => i.alreadyInPlace)) {
@@ -2414,9 +2484,9 @@ export async function main(options: MainOptions = {}) {
               if (denied) return denied;
             }
             // applyUndo plans again and refuses (approval_changed) unless that gives exactly the approved list.
-            const done = await withTrashLock(() => applyUndo(drive, journal, { id: undoPlan.id, expectedFingerprint: undoPlan.fingerprint, isPathAllowed: pathAllowed }));
+            const done = await withTrashLock(undoClaim, () => applyUndo(drive, journal, { id: undoPlan.id, expectedFingerprint: undoPlan.fingerprint, isPathAllowed: pathAllowed }));
             const listed = (l: typeof done.failed) => l.slice(0, 50).map((f) => ({ ...f, path: shown(f.path) }));
-            return ok({ applied: true, ...done, failed: listed(done.failed), unknown: listed(done.unknown) });
+            return ok({ applied: true, ...done, failed: listed(done.failed), unknown: listed(done.unknown), failedTotal: done.failed.length, unknownTotal: done.unknown.length });
           } catch (err) {
             if (err instanceof UndoError) return refuse(err.code, err.message);
             throw err;
@@ -2427,13 +2497,16 @@ export async function main(options: MainOptions = {}) {
           const { path: restorePath, uid: restoreUid, seen } = restoreArgs;
           // The listed item is part of what is approved (itemDigest: hashed, not shown), as for drive_delete. Model mode asks nobody.
           const bound: Record<string, FieldValue> = seen ? { itemDigest: digest(canonical([seen.target, seen.uid])) } : {};
+          const restoreFrom = seen?.target ?? restorePath;
+          const restoreClaim: Claim = { uses: restoreFrom ? itemNames([restoreFrom]) : "any" };
+          await notBusy(restoreClaim);
           const denied = await requireApproval({
             tool: name, effect: "reversible", fields: { ...fieldsOf({ path: restorePath, uid: restoreUid }), ...bound },
-            ...(restoreUid && !restorePath && seen ? { display: { item: seen.target } } : {}),
+            display: { destination: "not shown by the trash: it may be a shared folder, whose members would see the item", ...(restoreUid && !restorePath && seen ? { item: seen.target } : {}) },
           }, gateNeeded(false, {}));
           if (denied) return denied;
           // Checked again: the trash may have changed while the question was open.
-          const changed = await withTrashLock(async () => {
+          const changed = await withTrashLock(restoreClaim, async () => {
             if (!seen) { await drive.restore(restorePath, restoreUid); return false; }
             const now = await drive.resolveRestoreTarget(restorePath, restoreUid);
             if (now.target !== seen.target || now.uid !== seen.uid) return true;
@@ -2453,6 +2526,7 @@ export async function main(options: MainOptions = {}) {
               "Use drive_list_trash first to show the user what will be deleted, then ask for confirmation."
             );
           }
+          await notBusy({ exclusive: true });
           // Listed in every mode (a failed listing stops here), so the result and the audit entry say what was there.
           const listed = await emptyTrashOperation();
           const itemCount = listed.fields.itemCount as number;
@@ -2473,7 +2547,7 @@ export async function main(options: MainOptions = {}) {
           }
           if (note.approval) note.approval.items = itemCount;
           // The approval covers exactly the listed items: list again and compare, and let nothing trash or restore until the delete is done.
-          const changed = await withTrashLock(async () => {
+          const changed = await withTrashLock({ exclusive: true }, async () => {
             if (shown && opHash(await emptyTrashOperation()) !== opHash(listed)) return true;
             await drive.emptyTrash();
             return false;
@@ -2835,6 +2909,21 @@ export async function main(options: MainOptions = {}) {
     }
   };
 
+  // A model-mode refusal that may still be upgraded by asking the human: recorded only if it stays the call's answer.
+  const held = new WeakMap<ToolResult, () => void>();
+  // "ok" alone would read as fully done: say when the change was not confirmed or only partly applied.
+  const incomplete = (tool: string, result: ToolResult): string | undefined => {
+    if (!MUTATING_TOOL_NAMES.has(tool)) return undefined;
+    try {
+      const d = JSON.parse(result.content[0]?.text ?? "") as Record<string, unknown>;
+      if (d.outcomeUnverified) return "unverified";
+      const some = (v: unknown) => (Array.isArray(v) ? v.length : typeof v === "number" ? v : 0) > 0;
+      return some(d.failed) || some(d.unknown) || some(d.failedItems) ? "partial" : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
   // Every call, refused ones included, is recorded once it has an outcome.
   const handleCall = async (req: { params: { name: string; arguments?: Record<string, unknown> } }): Promise<ToolResult> => {
     const started = Date.now();
@@ -2845,7 +2934,7 @@ export async function main(options: MainOptions = {}) {
       try {
         audit.append({
           tool: truncate(name, 100), args: redactArgs(name, args, TOOL_DEFS.find((t) => t.name === name)?.inputSchema.properties ?? {}),
-          outcome, ...(code ? { code } : {}), ...(outcome === "ok" && note.approval ? { approval: note.approval } : {}), durationMs: Date.now() - started,
+          outcome, ...(code ? { code } : {}), ...(outcome !== "refused" && note.approval ? { approval: note.approval } : {}), durationMs: Date.now() - started,
         });
       } catch (err) {
         logger.warn(`Audit log write failed for ${name}: ${err instanceof Error ? err.message : String(err)}`);
@@ -2858,11 +2947,15 @@ export async function main(options: MainOptions = {}) {
       record("error", err instanceof McpError ? "unknown_tool" : "exception");
       throw err;
     }
-    if (!result.isError) record("ok");
-    else {
-      const o = resultOutcomes.get(result);
-      record(o?.outcome ?? "error", o?.code ?? "invalid");
-    }
+    const commit = () => {
+      if (!result.isError) record("ok", incomplete(name, result));
+      else {
+        const o = resultOutcomes.get(result);
+        record(o?.outcome ?? "error", o?.code ?? "invalid");
+      }
+    };
+    if (apMode === "model" && confirmationRefusals.has(result) && canElicit()) held.set(result, commit);
+    else commit();
     return result;
   };
 
@@ -2880,10 +2973,18 @@ export async function main(options: MainOptions = {}) {
         // let the human (never the model) grant it; any failure keeps the refusal.
         if (!confirmationRefusals.has(first) || !canElicit()) return first;
         const reason = (first.content?.[0]?.text ?? "").replace(/\s*(Describe this to the user|Ask the user|Show the user|Use \w+ first).*$/s, "");
-        const answer = await askApproval(`${req.params.name} needs your approval. ${showValue(reason, 300, 100)}\n${describeArgs(req.params.arguments ?? {})}`);
-        // Nobody said no (closed or failed): the first refusal stands, as in 1.10.1.
-        if (answer === "cancel" || answer === "error") return first;
-        return modelAnswer(req.params.name, answer) ?? handleCall({ params: { ...req.params, arguments: { ...(req.params.arguments ?? {}), confirmed: true } } });
+        let upgraded = false;
+        try {
+          const answer = await askApproval(`${req.params.name} needs your approval. ${showValue(reason, 300, 100)}\n${describeArgs(req.params.arguments ?? {})}`);
+          // Nobody said no (closed or failed): the first refusal stands, as in 1.10.1.
+          if (answer === "cancel" || answer === "error") return first;
+          const no = modelAnswer(req.params.name, answer);
+          if (no) return no;
+          upgraded = true;
+          return await handleCall({ params: { ...req.params, arguments: { ...(req.params.arguments ?? {}), confirmed: true } } });
+        } finally {
+          if (!upgraded) held.get(first)?.();
+        }
       });
     } finally {
       inFlight--;

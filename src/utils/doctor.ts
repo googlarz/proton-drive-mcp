@@ -1,7 +1,8 @@
 import { accessSync, constants, existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DriveService } from "../services/drive.js";
-import { runDriveRaw, wellKnownCliDirs } from "./subprocess.js";
+import { runDriveRaw, signInCommand, wellKnownCliDirs } from "./subprocess.js";
+import { AuditLog, auditLogInside } from "./audit.js";
 import { cliCompatWarning, TESTED_CLIS } from "./cliVersion.js";
 import { chooseEngines, ocrEnabled, ocrLanguages, resolveTool, runOcrTool } from "../services/ocr.js";
 import { defaultConfigPath, findOwnServerKey, isDirectory, isExecutableFile, resolveBinary, resolveDriveCli } from "./claudeConfig.js";
@@ -54,7 +55,7 @@ async function cliChecks(): Promise<{ checks: Check[]; cliPath?: string }> {
     const auth = await new DriveService().authStatus();
     checks.push(auth.authenticated
       ? { id: "auth", status: "ok", message: "Authenticated" }
-      : { id: "auth", status: "fail", message: "Not authenticated", hint: "Run `proton-drive auth login`." });
+      : { id: "auth", status: "fail", message: "Not authenticated", hint: `Run \`${signInCommand()}\`.` });
   } catch (e) {
     checks.push({ id: "auth", status: "fail", message: `Authentication probe failed: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`, hint: "This is not necessarily an expired login. Run `proton-drive filesystem info /my-files` to see the error." });
   }
@@ -105,6 +106,12 @@ function configCheck(configPath: string, cliPath: string | undefined): Check {
       message: `Entry "${key}" found, but has no PROTON_DRIVE_BIN and ${cliPath} is outside Claude Desktop's minimal PATH`,
       hint: `Claude Desktop probably will not find the CLI. ${SETUP_HINT}`,
     };
+  }
+  // The server refuses to start on this: check the entry's own environment, not the terminal's.
+  const env = (entry?.env ?? {}) as Record<string, unknown>;
+  const audit = typeof env["PROTON_DRIVE_AUDIT_LOG"] === "string" ? AuditLog.fromEnv(env["PROTON_DRIVE_AUDIT_LOG"]) : undefined;
+  if (audit && typeof env["PROTON_DRIVE_SYNC_PATH"] === "string" && env["PROTON_DRIVE_SYNC_PATH"] && auditLogInside(audit.file, env["PROTON_DRIVE_SYNC_PATH"])) {
+    return { id, status: "fail", message: `Entry "${key}": PROTON_DRIVE_AUDIT_LOG is inside PROTON_DRIVE_SYNC_PATH, so the server will not start`, hint: "Move the audit log outside the sync folder." };
   }
   const sync = typeof entry?.env?.PROTON_DRIVE_SYNC_PATH === "string" ? `, PROTON_DRIVE_SYNC_PATH=${entry.env.PROTON_DRIVE_SYNC_PATH}` : "";
   return { id, status: "ok", message: `Entry "${key}" in ${configPath} looks good${typeof bin === "string" ? ` (PROTON_DRIVE_BIN=${bin}${sync})` : ""}` };

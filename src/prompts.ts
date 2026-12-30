@@ -41,7 +41,7 @@ export const PROMPTS = [
   },
 ] as const;
 
-const TEXTS: Record<string, (a: Record<string, string>) => string> = {
+const TEXTS: Record<string, (a: Record<string, string>, o: { undoOff?: boolean }) => string> = {
   "organise-folder": (a) => {
     const path = validateRemotePath(a.path);
     if (path === "/") throw new Error("path must be a folder such as /my-files, not '/'");
@@ -63,22 +63,21 @@ Use drive_search with the most selective name, extension and date filters the de
 Use drive_usage to find the largest folders and files, drive_find_duplicates to find redundant copies, and drive_list_trash to see what the trash holds. Finish with a short prioritised action list with estimated space saved. Do not delete or move anything; propose only.`,
   "sharing-audit": () => `Audit what I share from Proton Drive.
 Use drive_sharing_audit to list shared folders, members, pending invitations and public links. Explain the risks in plain language (for example public links without a password, editors who no longer need access, stale invitations) and suggest what to tighten. Do not revoke anything without my explicit OK.`,
-  "drive-checkup": (a) => {
+  "drive-checkup": (a, { undoOff }) => {
     const path = validateRemotePath(a.path);
     if (path === "/") throw new Error("path must be a folder such as /my-files, not '/'");
     return `Give my Proton Drive folder ${path} a checkup.
 1. Call drive_checkup for that path and summarise the result in plain language: the score, what matters most, and what each finding means. Say if the scan was incomplete.
-2. If it lists duplicates or empty folders, offer drive_cleanup for them. Everything it removes goes to the trash and can be undone. Show me the plan first; the server asks me to approve the exact list itself.
-3. Mention that drive_undo puts back what drive_cleanup (or an earlier trash, move or rename) changed, while the items are still in the trash.
-Sharing risks and large old files are for me to decide: describe them, change nothing.`;
+2. If it lists duplicates or empty folders, offer drive_cleanup for them. Everything it removes goes to the trash${undoOff ? "; undo is switched off, so restoring is done in the Proton Drive app" : " and can be undone"}. Show me the plan first; the server asks me to approve the exact list itself.
+${undoOff ? "" : "3. Mention that drive_undo puts back what drive_cleanup (or an earlier trash, move or rename) changed, while the items are still in the trash.\n"}Sharing risks and large old files are for me to decide: describe them, change nothing.`;
   },
 };
 
-export function getPromptText(name: string, args: Record<string, unknown>): string | undefined {
+export function getPromptText(name: string, args: Record<string, unknown>, options: { undoOff?: boolean } = {}): string | undefined {
   const def = PROMPTS.find((p) => p.name === name);
   if (!def) return undefined;
   const allowed = new Set<string>(def.arguments.map((x) => x.name));
   for (const k of Object.keys(args)) if (!allowed.has(k)) throw new Error(`Unknown argument '${k}'. Allowed: ${[...allowed].join(", ") || "(none)"}.`);
   for (const x of def.arguments) if (x.required && typeof args[x.name] !== "string") throw new Error(`Missing required argument '${x.name}' (string).`);
-  return TEXTS[name](args as Record<string, string>);
+  return TEXTS[name](args as Record<string, string>, options);
 }

@@ -6,9 +6,10 @@ import { walkMeta, type WalkFn } from "./analytics.js";
 const DAY_MS = 86_400_000;
 const UNIT_MS: Record<string, number> = { h: 3_600_000, d: DAY_MS, w: 7 * DAY_MS };
 const FILE_NAME = "changes-snapshot.json";
-export const SNAPSHOT_VERSION = 1;
+export const SNAPSHOT_VERSION = 2; // 2: uploadedAt changed meaning, so older snapshots are not comparable
 export const SNAPSHOT_MAX_BYTES = 50 * 1024 * 1024;
 const MAX_ROOTS = 8;
+const MAX_LIMIT = 500; // the schema maximum of `limit`
 const DEFAULT_LIMIT = 50;
 
 /** "7d", "12h", "2w" (relative to now) or an ISO date/time. */
@@ -136,9 +137,16 @@ export async function driveRecentChanges(
   const diff = prev ? diffSnapshots(prev.files, cur) : undefined;
   const cap = <T>(xs: T[] | undefined) => (xs ? { total: xs.length, items: xs.slice(0, limit) } : undefined);
 
+  // A list cut off at `limit` has not been seen: moving the baseline past it would lose those changes for good.
+  const cutOff = diff ? Math.max(diff.added.length, diff.removed.length, diff.modified.length, diff.moved.length) : 0;
+  const unseen = cutOff > limit;
+
   let saved = false;
   if (o.snapshot === "save") {
-    if (!trustworthy) {
+    if (trustworthy && unseen) {
+      notes.push(`Snapshot not saved, the previous one is kept: the longest list has ${cutOff} changes and only ${limit} are shown. ` +
+        (cutOff <= MAX_LIMIT ? `Call again with limit ${cutOff} or more.` : `More than ${MAX_LIMIT} cannot be shown: compare a narrower folder, or run \`proton-drive-cli index clear\` (this also deletes the search and content indexes) to accept them unseen and save a new baseline.`));
+    } else if (!trustworthy) {
       /* never overwrite a good snapshot with a partial one: it would fake mass deletions */
     } else {
       const roots: Record<string, RootSnapshot> = { ...(sameAccount ? file!.roots : {}), [walk.root]: { savedAt: now, files: cur } };

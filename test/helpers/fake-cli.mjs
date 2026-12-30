@@ -89,6 +89,12 @@ function isListing(text) {
 const scripted = process.env.FAKE_STDOUT;
 const payload = scripted === undefined || (defaultReply() !== "[]" && isListing(scripted)) ? defaultReply() : scripted;
 
+// FAKE_ALBUMS: comma list of empty albums that `album list` shows, in any mode (album operations require a real match).
+if (process.env.FAKE_ALBUMS && argv[0] === "album" && argv[1] === "list") {
+  process.stdout.write(JSON.stringify(process.env.FAKE_ALBUMS.split(",").map((name) => ({ name, uid: `al-${name}`, album: { photoCount: 0 } }))) + "\n");
+  process.exit(0);
+}
+
 switch (brokenVersion === "hang" ? "hang" : mode) {
   case "json": {
     const upload = argv[0] === "filesystem" && argv[1] === "upload";

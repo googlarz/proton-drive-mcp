@@ -64,6 +64,7 @@ export interface UndoPlanResult {
   restore: string[];
   /** "<now> -> <before>" for each item that would be moved or renamed back (approval dialog). */
   moveBack: string[];
+  touches: string[];
   /** Stable hash of exactly what apply would do; pass it back as `expectedFingerprint`. */
   fingerprint: string;
 }
@@ -301,6 +302,8 @@ export async function planUndo(drive: UndoDrive, journal: UndoJournal, o: { id?:
     restorableCount: doing.length,
     restore: doing.filter((i) => i.op === "restore").map((i) => i.from),
     moveBack: doing.filter((i) => i.op !== "restore").map((i) => `${i.to} -> ${i.from}`),
+    // Every path the undo reads or writes, for the server's change lock.
+    touches: doing.flatMap((i) => [i.from, ...(i.to ? [i.to] : [])]),
     fingerprint: c.fingerprint,
   };
 }

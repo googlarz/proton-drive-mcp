@@ -116,7 +116,7 @@ describe("init: failures give the next step", () => {
     const r = await run(["init", "--config", join(tmp(), "c.json")], { mode: "auth-fail" });
     assert.equal(r.code, 1);
     assert.match(r.stdout, /✗ auth: Not authenticated/);
-    assert.match(r.stdout, /Next step: Run `proton-drive auth login`/);
+    assert.match(r.stdout, /Next step: Run `'.*fake-cli\.mjs' auth login`/);
     assert.match(r.stdout, /claude mcp add/);
   });
 

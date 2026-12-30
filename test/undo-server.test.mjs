@@ -288,7 +288,8 @@ describe("review fixes: original folder identity, /trash listings, dialog effect
       await ctx.call("drive_move", { sourcePath: "/my-files/inbox/b.pdf", destinationPath: "/my-files/docs/b.pdf" });
       assert.equal(trashListings(ctx), 0);
       await ctx.call("drive_bulk_trash", { paths: ["/my-files/docs/b.pdf"], confirmed: true });
-      assert.equal(trashListings(ctx), 1);
+      // One before the question (same-named items are disclosed there), one under the lock that also serves the record.
+      assert.equal(trashListings(ctx), 2);
     });
   });
 

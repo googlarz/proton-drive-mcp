@@ -128,6 +128,17 @@ const READABLE_ERRORS: Record<string, string> = {
   "Add to album|APICodeError|2500": "that photo is already in the album",
 };
 
+function mapAlbum(item: Record<string, unknown>): Album {
+  const albumInfo = (item.album ?? {}) as Record<string, unknown>;
+  return {
+    uid: typeof item.uid === "string" ? item.uid : undefined,
+    name: unwrapResult(item.name, "[unnamed]"),
+    photoCount: typeof albumInfo.photoCount === "number" ? albumInfo.photoCount : undefined, // unknown is not zero
+    isShared: Boolean(item.isShared ?? false),
+    creationTime: typeof item.creationTime === "string" ? item.creationTime : undefined,
+  };
+}
+
 // `filesystem move|copy|trash|delete|restore` answer with one {uid, ok, error} per item. Anything else (no output, a short
 // array, entries without ok:true) does not say what happened to the items, so it is never success.
 function assertItemsConfirmed(result: unknown, action: string, expected: number): void {
@@ -282,7 +293,9 @@ export class DriveService {
   // it means something unexpected happened, not that the session is invalid.
   async authStatus(): Promise<AuthStatus> {
     try {
-      await this.run(["filesystem", "info", "/my-files"]);
+      const info = await this.run(["filesystem", "info", "/my-files"]);
+      // A blank or unreadable answer proves nothing about the session.
+      if (!info || typeof info !== "object") throw new Error("The CLI gave no readable answer for /my-files, so the sign-in could not be verified.");
       return { authenticated: true };
     } catch (err) {
       if (err instanceof DriveNotAuthenticatedError) return { authenticated: false };
@@ -501,6 +514,10 @@ export class DriveService {
     if (src.name !== dst.name && dst.name.includes("\\/")) {
       throw new Error(`destination name must not contain '/': ${destinationPath}`);
     }
+    // The CLI would read such a name as an option; refused here so a move is never left half-done.
+    if (src.name !== dst.name && dst.name.startsWith("-")) {
+      throw new Error(`destination name must not start with '-': ${destinationPath}`);
+    }
 
     if (src.parent === dst.parent) {
       if (src.name === dst.name) {
@@ -712,13 +729,14 @@ export class DriveService {
   // address is a member, and matches case-sensitively — so a wrong-case address
   // was reported as revoked while the real member kept access. Verify against
   // the current members first and send the canonical address.
-  async shareRevoke(remotePath: string, email: string): Promise<void> {
+  async shareRevoke(remotePath: string, email: string): Promise<{ publicLink: boolean }> {
     const status = await this.shareStatus(remotePath);
     const match = status.members.find((m) => m.email.toLowerCase() === email.toLowerCase());
     if (!match) {
       throw new Error(`${email} is not a member or pending invitee of ${remotePath}`);
     }
     await this.shareRemove(remotePath, [match.email], false);
+    return { publicLink: Boolean(status.shareUrl) };
   }
 
   // Removes every member and pending invitation. `removed` is how many there
@@ -777,11 +795,13 @@ export class DriveService {
 
   private parsePublicLink(result: unknown): PublicLink {
     const r = (result ?? {}) as Record<string, unknown>;
+    if (r.ok === false) throw new Error(`The CLI reported that the public link was not set${typeof r.error === "string" ? `: ${r.error}` : "."}`);
     const urlAccess = (r.urlAccess ?? {}) as Record<string, unknown>;
     const url = r.url ?? urlAccess.url;
     const role = r.role ?? urlAccess.role;
     const expirationTime = r.expirationTime ?? urlAccess.expirationTime;
     return {
+      ...(result !== null && result !== undefined ? {} : { outcomeUnverified: true as const, note: "The CLI returned no answer, so it is unverified whether the link was set. Check the sharing status before relying on it." }),
       url: typeof url === "string" ? url : undefined,
       role: (["viewer", "editor", "admin"].includes(String(role)) ? role : undefined) as ShareRole | undefined,
       expirationTime: typeof expirationTime === "string" ? expirationTime : undefined,
@@ -825,8 +845,11 @@ export class DriveService {
     try {
       assertItemsConfirmed(result, action, total);
     } catch (err) {
-      const okCount = Array.isArray(result) ? (result as { ok?: boolean }[]).filter((i) => i?.ok === true).length : 0;
-      throw new Error(`${(err as Error).message} [${okCount} of ${total} items succeeded; verify with drive_list]`);
+      // Counted only when there is exactly one yes or no per item; anything else says nothing about how many were applied.
+      const items = Array.isArray(result) && result.length === total && result.every((i) => typeof (i as { ok?: unknown } | null)?.ok === "boolean")
+        ? (result as { ok: boolean }[]) : undefined;
+      const tally = items ? `${items.filter((i) => i.ok).length} of ${total} items succeeded` : "how many items were applied is unknown";
+      throw new Error(`${(err as Error).message} [${tally}; verify with drive_list]`);
     }
   }
 
@@ -972,41 +995,39 @@ export class DriveService {
     const result = await this.run(["album", "list"]);
     if (result === null) return [];
     if (!Array.isArray(result)) throw new DriveParseError(`Expected array from album list, got: ${JSON.stringify(result).slice(0, 100)}`);
-    return result.map((item: Record<string, unknown>) => {
-      const albumInfo = (item.album ?? {}) as Record<string, unknown>;
-      return {
-        uid: typeof item.uid === "string" ? item.uid : undefined,
-        name: unwrapResult(item.name, "[unnamed]"),
-        photoCount: typeof albumInfo.photoCount === "number" ? albumInfo.photoCount : undefined, // unknown is not zero
-        isShared: Boolean(item.isShared ?? false),
-        creationTime: typeof item.creationTime === "string" ? item.creationTime : undefined,
-      };
-    });
+    return result.map(mapAlbum);
   }
 
-  // Confirmed live: the CLI happily creates a second album with the same name,
-  // and every /albums/<name> path is then ambiguous (update renamed one album,
-  // delete removed a different one, with no error). Refuse duplicates, and
-  // refuse to act on a path that is already ambiguous.
   async createAlbum(name: string): Promise<void> {
-    const existing = await this.listAlbums();
+    const existing = await this.listAlbumsStrict();
     if (existing.some((a) => a.name === name)) {
       throw new Error(`An album named '${name}' already exists`);
     }
     await this.run(["album", "create", name]);
   }
 
-  private async assertAlbumUnambiguous(albumPath: string): Promise<void> {
-    const name = unescapeName(albumPath.replace(/^\/albums\//, ""));
-    if (name.includes("/")) return; // not a plain /albums/<name> path
-    const count = (await this.listAlbums()).filter((a) => a.name === name).length;
-    if (count > 1) {
-      throw new Error(`Ambiguous album path ${albumPath}: ${count} albums are named '${name}'. Rename or delete one of them in the Proton Photos app first.`);
+  // For the checks before a change: a blank answer is not "no albums", it says nothing.
+  private async listAlbumsStrict(): Promise<Album[]> {
+    const result = await this.run(["album", "list"]);
+    if (!Array.isArray(result)) throw new DriveParseError("The album list could not be read, so the album could not be checked. Nothing was changed.");
+    return result.map(mapAlbum);
+  }
+
+  /** The one album behind /albums/<name>. */
+  private async findAlbum(albumPath: string): Promise<Album> {
+    const { parent, name: escaped } = splitRemotePath(albumPath);
+    if (parent !== "/albums" || !escaped) throw new Error(`${albumPath} is not an album path: use /albums/<name> (write a "/" in the name as "\\/").`);
+    const name = unescapeName(escaped);
+    const matches = (await this.listAlbumsStrict()).filter((a) => a.name === name);
+    if (matches.length > 1) {
+      throw new Error(`Ambiguous album path ${albumPath}: ${matches.length} albums are named '${name}'. Rename or delete one of them in the Proton Photos app first.`);
     }
+    if (matches.length === 0) throw new Error(`Could not find album ${albumPath} in the album list. Check the name with photos_list_albums.`);
+    return matches[0];
   }
 
   async updateAlbum(albumPath: string, name?: string, coverPhotoUid?: string): Promise<void> {
-    await this.assertAlbumUnambiguous(albumPath);
+    await this.findAlbum(albumPath);
     const args = ["album", "update", albumPath];
     if (name) args.push("--name", name);
     if (coverPhotoUid) args.push("--cover-photo-uid", coverPhotoUid);
@@ -1014,15 +1035,9 @@ export class DriveService {
   }
 
   async deleteAlbum(albumPath: string, force: boolean, save: boolean): Promise<void> {
-    await this.assertAlbumUnambiguous(albumPath);
+    const album = await this.findAlbum(albumPath);
     // CLI 0.8.0 deletes a non-empty album even without --force (confirmed live).
     if (!force) {
-      const name = unescapeName(albumPath.replace(/^\/albums\//, ""));
-      const album = (await this.listAlbums()).find((a) => a.name === name);
-      // Fail closed: if the album can't be matched, emptiness can't be checked.
-      if (!album) {
-        throw new Error(`Could not find album ${albumPath} in the album list to check that it is empty. Check the name with photos_list_albums, or pass force to delete it anyway.`);
-      }
       let count = album.photoCount;
       if (count === undefined) {
         const photos = await this.run(["album", "photos", albumPath]);
@@ -1040,7 +1055,7 @@ export class DriveService {
   }
 
   async listAlbumPhotos(albumPath: string, loadDetails = false): Promise<AlbumPhoto[]> {
-    await this.assertAlbumUnambiguous(albumPath);
+    await this.findAlbum(albumPath);
     const args = ["album", "photos", albumPath];
     if (loadDetails) args.push("--load-details");
     const result = await this.run(args);
@@ -1050,12 +1065,12 @@ export class DriveService {
   }
 
   async addPhotoToAlbum(albumPath: string, photoPath: string): Promise<void> {
-    await this.assertAlbumUnambiguous(albumPath);
+    await this.findAlbum(albumPath);
     assertItemsOk(await this.run(["album", "add-photo", albumPath, photoPath]), "Add to album");
   }
 
   async removePhotoFromAlbum(albumPath: string, photoPath: string): Promise<void> {
-    await this.assertAlbumUnambiguous(albumPath);
+    await this.findAlbum(albumPath);
     assertItemsOk(await this.run(["album", "remove-photo", albumPath, photoPath]), "Remove from album");
   }
 

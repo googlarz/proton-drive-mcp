@@ -853,7 +853,7 @@ describe("updateAlbum", () => {
   it("passes --name when only renaming", async () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
-    t.setResult(null);
+    t.queue([{ name: "Old" }], null);
     await drive.updateAlbum("/albums/Old", "New Name");
     assert.deepEqual(t.lastCall(), ["album", "update", "/albums/Old", "--name", "New Name"]);
   });
@@ -861,7 +861,7 @@ describe("updateAlbum", () => {
   it("passes --cover-photo-uid when only changing the cover", async () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
-    t.setResult(null);
+    t.queue([{ name: "Old" }], null);
     await drive.updateAlbum("/albums/Old", undefined, "uid-123");
     assert.deepEqual(t.lastCall(), ["album", "update", "/albums/Old", "--cover-photo-uid", "uid-123"]);
   });
@@ -869,7 +869,7 @@ describe("updateAlbum", () => {
   it("passes both flags when both are provided", async () => {
     const t = makeRunner();
     const drive = new DriveService(t.runner);
-    t.setResult(null);
+    t.queue([{ name: "Old" }], null);
     await drive.updateAlbum("/albums/Old", "New", "uid-123");
     assert.deepEqual(t.lastCall(), ["album", "update", "/albums/Old", "--name", "New", "--cover-photo-uid", "uid-123"]);
   });

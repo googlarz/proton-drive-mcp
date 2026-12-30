@@ -52,6 +52,9 @@ describe("tool tier", () => {
     assert.ok(size(human) <= 53_700, `full, default (human) mode ${size(human)} bytes`);
     assert.ok(size(full) <= 52_600, `full, model mode ${size(full)} bytes`);
     assert.ok(size(core) <= 18_000, `core ${size(core)} bytes`);
+    // Human mode (the default) has longer texts than the model-mode core above.
+    const coreHuman = await withServer({ PROTON_DRIVE_TOOL_TIER: "core", PROTON_DRIVE_APPROVAL: "human" }, (c) => c.listTools());
+    assert.ok(size(coreHuman) <= 18_300, `core, human mode ${size(coreHuman)} bytes`);
   });
 
   it("core refuses a hidden tool at call time without touching the CLI", async () => {

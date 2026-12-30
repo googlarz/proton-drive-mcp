@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.14.3 — 2026-12-30
+
+Fixes from a review of 1.14.2.
+
+### Behaviour changes
+- `proton-drive-cli` exits with status 3 when a change was sent but the Proton Drive CLI did not confirm it: neither success (0) nor a known failure (1).
+- Local path checks look at every segment of a path, not only the file name, and also refuse lookalike spellings. Uploading or downloading through a segment named like a secret file or credential folder is refused; recursive scans skip credential folders. The same lists apply to files inside the sync folder. `PROTON_DRIVE_ALLOW_SENSITIVE_PATHS=1` still turns the check off.
+- Bulk move and undo approvals list every item.
+- A change waits, or is refused as busy, only for work that overlaps it (same paths or trash names); `drive_empty_trash` still holds back every change that involves the trash. A replacing upload and its snapshot count as one step.
+- `drive_content_index` with `action: "clear"` refuses a `path` (it always removes the whole index) and is advertised as destructive.
+- Renaming or moving to a name that starts with `-` is refused.
+- `setup-claude-desktop` and `init --write` do not add a second entry when the server is already registered under another key, and `init --write` writes nothing when a prerequisite check fails.
+- Change snapshots saved by earlier versions are not compared with new ones. A comparison cut off at `limit` no longer replaces the saved snapshot.
+- With `PROTON_DRIVE_REMOTE_ROOTS`, a tool tier or `readonly`, tool lists and texts no longer offer what is refused.
+
+### Security
+- Bulk move, bulk trash and cleanup check the items' identity again while holding the change lock. Cleanup also holds the copy each duplicate keeps, and a path spelled with extra or trailing slashes no longer gets past a held claim.
+- The fallback to the last known account key, used on network and timeout errors, is limited to a few minutes.
+
+### Fixed
+- Album operations need a readable album listing and exactly one match.
+- Before approval, bulk trash and cleanup say how many items cannot be restored from here.
+- After a partial batch the undo code is returned, and counts are reported only from results that can be counted.
+- Unverified and partial outcomes are marked as such in the audit log.
+- A blank answer no longer counts as signed in, and a public link answer with `ok: false` is an error.
+- `drive_search_content` works offline after the account has been seen. Files skipped as too large are indexed once `maxFileMB` is raised.
+- Replacing a file in the sync folder keeps its extended attributes on macOS; leftover temporary files and old unmarked download folders are removed.
+- `drive_read_many` keeps each file's extraction note; `doctor` fails a setup whose audit log is inside the sync folder.
+
+### Dependencies
+- `@modelcontextprotocol/sdk` 1.32.3, `hono` 4.13.28, `fflate` 0.8.4, `@types/node` 22.20.8, CodeQL action 4.39.7, `node-forge` 1.5.0 (bundle tooling).
+
+Note: because bulk move and undo now show every item, only small batches (about 4 to 17 items) fit the macOS window; larger ones use your client's own dialog or the terminal approval.
+
 ## 1.14.2 — 2026-12-22
 
 Fixes from a review of 1.14.1.
