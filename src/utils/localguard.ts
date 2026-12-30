@@ -52,7 +52,13 @@ const SECRET_DIR_NAMES = new Set([".ssh", ".aws", ".gnupg"]);
 const SECRET_UNDER = new Map<string, string[]>([[".docker", ["config.json"]], [".kube", ["config"]], [".config", ["gcloud"]]]);
 
 // macOS and Windows file systems are case-insensitive by default: ~/.SSH is ~/.ssh there, so the comparison must be too.
-const fold = (p: string): string => (process.platform === "darwin" || process.platform === "win32" ? p.toLowerCase() : p);
+const caseless = (): boolean => process.platform === "darwin" || process.platform === "win32";
+/** A name as a filesystem may match it: compatibility forms (NFKC) and full case folding. Never turns it into "..", "." or two names. */
+export const foldName = (name: string): string => {
+  const f = name.normalize("NFKC").toUpperCase().toLowerCase();
+  return f === "." || f === ".." || /[\\/]/.test(f) ? name.toLowerCase() : f;
+};
+const fold = (p: string): string => (caseless() ? p.split(sep).map(foldName).join(sep) : p);
 
 /**
  * "~" and "~/..." mean the home folder ("~user" is left alone). Must run before the guard checks so they see the real
@@ -64,12 +70,18 @@ export function expandHome(path: string): string {
   return isAbsolute(home) ? home + path.slice(1) : path;
 }
 
-function isInside(root: string, target: string): boolean {
-  const rel = relative(fold(root), fold(target));
+/** Plain case folding where the file system ignores case. The only comparison that may be used to PERMIT something. */
+const caseOnly = (p: string): string => (caseless() ? p.toLowerCase() : p);
+
+function isInside(root: string, target: string, norm = caseOnly): boolean {
+  const rel = relative(norm(root), norm(target));
   if (rel === "") return true;
   if (isAbsolute(rel)) return false;
   return rel !== ".." && !rel.startsWith(".." + sep);
 }
+
+/** For refusals only: also matches lookalike spellings (see foldName). */
+const deniedInside = (root: string, target: string): boolean => isInside(root, target, fold);
 
 /** realpath of the deepest existing ancestor + remaining segments; follows dangling symlinks manually. */
 function realResolve(p: string, depth = 0): string {
@@ -107,6 +119,10 @@ function realResolve(p: string, depth = 0): string {
 /** Protected absolute locations, or null when the denylist is off (allowlist set or PROTON_DRIVE_ALLOW_SENSITIVE_PATHS=1). */
 function deniedPaths(): Set<string> | null {
   if (rootsEnv().length > 0 || process.env["PROTON_DRIVE_ALLOW_SENSITIVE_PATHS"] === "1") return null;
+  return protectedPaths();
+}
+
+function protectedPaths(): Set<string> {
   const home = homedir();
   const denied = new Set<string>();
   for (const rel of HOME_DENY) {
@@ -125,7 +141,38 @@ function rootsEnv(): string[] {
   return env ? env.split(delimiter).filter((r) => r.trim() !== "") : [];
 }
 
-const nameDenied = (name: string): boolean => NAME_DENY.some((re) => re.test(name.toLowerCase()));
+const nameDenied = (name: string): boolean => NAME_DENY.some((re) => re.test(foldName(name)));
+
+/** A folder that is itself a credential folder, such as a copied .ssh or .config/gcloud. */
+const isSecretDir = (path: string): boolean => {
+  const name = fold(basename(path));
+  return SECRET_DIR_NAMES.has(name) || SECRET_UNDER.get(fold(basename(dirname(path))))?.includes(name) === true;
+};
+
+/** True when any segment of the path is a secret file name or a credential folder. */
+const hasSecretSegment = (path: string): boolean => {
+  for (let cur = path; dirname(cur) !== cur; cur = dirname(cur)) if (nameDenied(basename(cur)) || isSecretDir(cur)) return true;
+  return false;
+};
+
+/**
+ * The deny lists for a file inside the sync folder (drive_write_file and local reads). PROTON_DRIVE_LOCAL_ROOT does not
+ * govern the sync folder, so it does not switch this off; PROTON_DRIVE_ALLOW_SENSITIVE_PATHS=1 does.
+ */
+export function assertSyncPathAllowed(syncRoot: string, absPath: string): void {
+  if (process.env["PROTON_DRIVE_ALLOW_SENSITIVE_PATHS"] === "1") return;
+  const lexical = resolve(absPath);
+  const real = realResolve(lexical);
+  const refuse = () => { throw new Error(`path is a protected or secret file and cannot be used: ${absPath} (set PROTON_DRIVE_ALLOW_SENSITIVE_PATHS=1 to disable this check)`); };
+  for (const d of protectedPaths()) if (deniedInside(d, real) || deniedInside(d, lexical)) refuse();
+  for (const [root, path] of [[resolve(syncRoot), lexical], [realResolve(syncRoot), real]] as const) {
+    let cur = root;
+    for (const part of relative(root, path).split(sep)) {
+      cur = join(cur, part);
+      if (nameDenied(part) || isSecretDir(cur)) refuse();
+    }
+  }
+}
 
 /** True when a directory entry must not be read during a recursive scan (secret-file name or protected path). Always false when the denylist is off. */
 export function isProtectedEntry(fullPath: string, name: string): boolean {
@@ -136,8 +183,8 @@ export function isProtectedEntry(fullPath: string, name: string): boolean {
 }
 
 function isDeniedEntry(denied: Set<string>, name: string, real: string, lexical: string): boolean {
-  if (nameDenied(name)) return true;
-  for (const d of denied) if (isInside(d, real) || isInside(d, lexical)) return true;
+  if (nameDenied(name) || isSecretDir(real) || isSecretDir(lexical)) return true;
+  for (const d of denied) if (deniedInside(d, real) || deniedInside(d, lexical)) return true;
   return false;
 }
 
@@ -152,7 +199,6 @@ function assertTreeAllowed(realRoot: string, checkNames: boolean, label: string)
   let seen = 0;
   while (stack.length) {
     const dir = stack.pop() as string;
-    const parentName = fold(basename(dir));
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
     for (const e of entries) {
@@ -166,8 +212,7 @@ function assertTreeAllowed(realRoot: string, checkNames: boolean, label: string)
         if (!isInside(realRoot, target)) throw new Error(`local folder contains a symlink that points outside it and cannot be uploaded: ${rel} in ${label}`);
         continue;
       }
-      const lower = fold(e.name);
-      if (checkNames && (nameDenied(e.name) || (e.isDirectory() && SECRET_DIR_NAMES.has(lower)) || SECRET_UNDER.get(parentName)?.includes(lower))) {
+      if (checkNames && (nameDenied(e.name) || isSecretDir(full))) {
         throw new Error(`local folder contains a protected or secret file and cannot be uploaded: ${rel} in ${label} (set PROTON_DRIVE_ALLOW_SENSITIVE_PATHS=1 to disable this check)`);
       }
       if (e.isDirectory()) stack.push(full);
@@ -186,7 +231,7 @@ function hasVersionsDir(dir: string): boolean {
     for (const e of entries) {
       if (++seen > MAX_TREE_ENTRIES) throw new Error(`local folder has more than ${MAX_TREE_ENTRIES} entries, too many to check for .versions snapshot folders: ${dir}`);
       if (!e.isDirectory()) continue;
-      if (e.name.toLowerCase() === ".versions") return true;
+      if (foldName(e.name) === ".versions") return true;
       stack.push(join(d, e.name));
     }
   }
@@ -203,8 +248,8 @@ function assertNotWriteProtected(lexical: string, real: string, absPath: string,
   if (log && isAbsolute(log)) {
     for (const f of [log, log + ".lock"]) {
       const rf = realResolve(f);
-      if (isInside(rf, real) || isInside(rf, lexical)) throw new Error(`local path is the audit log and cannot be written: ${absPath}`);
-      if (contains && (isInside(real, rf) || isInside(lexical, rf))) throw new Error(`the item would be written over a folder that holds the audit log, which cannot be written: ${absPath}`);
+      if (deniedInside(rf, real) || deniedInside(rf, lexical)) throw new Error(`local path is the audit log and cannot be written: ${absPath}`);
+      if (contains && (deniedInside(real, rf) || deniedInside(lexical, rf))) throw new Error(`the item would be written over a folder that holds the audit log, which cannot be written: ${absPath}`);
     }
   }
   // The approvals folder holds the human's yes/no records, the undo journal what `drive_undo` puts back, and the index folder the
@@ -212,18 +257,18 @@ function assertNotWriteProtected(lexical: string, real: string, absPath: string,
   // reach any of them, equal it, or (for write targets) contain it.
   for (const [dir, label] of [[resolveApprovalDir(process.env), "approvals folder"], [resolveUndoDir(process.env), "undo journal folder"]] as const) {
     for (const a of new Set([realResolve(dir), resolve(dir)])) {
-      if (isInside(a, real) || isInside(a, lexical)) throw new Error(`local path is the ${label} and cannot be written: ${absPath}`);
-      if (contains && (isInside(real, a) || isInside(lexical, a))) throw new Error(`the item would be written over a folder that holds the ${label}, which cannot be written: ${absPath}`);
+      if (deniedInside(a, real) || deniedInside(a, lexical)) throw new Error(`local path is the ${label} and cannot be written: ${absPath}`);
+      if (contains && (deniedInside(real, a) || deniedInside(lexical, a))) throw new Error(`the item would be written over a folder that holds the ${label}, which cannot be written: ${absPath}`);
     }
   }
   const sync = process.env["PROTON_DRIVE_SYNC_PATH"];
   if (sync && isAbsolute(sync)) {
     const syncReal = realResolve(sync);
-    const inSync = isInside(syncReal, real);
+    const inSync = deniedInside(syncReal, real);
     if (inSync && fold(relative(syncReal, real)).split(sep).includes(".versions")) {
       throw new Error(`local path is inside a .versions snapshot folder and cannot be written: ${absPath}`);
     }
-    if (contains && ((isInside(real, syncReal) && !inSync) || (inSync && isDirectory(real) && hasVersionsDir(real)))) {
+    if (contains && ((deniedInside(real, syncReal) && !isInside(syncReal, real)) || (inSync && isDirectory(real) && hasVersionsDir(real)))) {
       throw new Error(`the item would be written over a folder that holds a .versions snapshot folder, which cannot be written: ${absPath}`);
     }
   }
@@ -232,9 +277,9 @@ function assertNotWriteProtected(lexical: string, real: string, absPath: string,
   const index = indexDir();
   for (const i of new Set([realResolve(index), resolve(index)])) {
     for (const p of [real, lexical]) {
-      if (isInside(i, p) && fold(p) !== fold(i)) throw new Error(`local path is inside the index/cache folder and cannot be written: ${absPath}`);
+      if (deniedInside(i, p) && caseOnly(p) !== caseOnly(i)) throw new Error(`local path is inside the index/cache folder and cannot be written: ${absPath}`);
     }
-    if (contains && isDirectory(i) && (isInside(real, i) || isInside(lexical, i))) throw new Error(`the item would be written over a folder that holds the index/cache folder, which cannot be written: ${absPath}`);
+    if (contains && isDirectory(i) && (deniedInside(real, i) || deniedInside(lexical, i))) throw new Error(`the item would be written over a folder that holds the index/cache folder, which cannot be written: ${absPath}`);
   }
 }
 
@@ -243,7 +288,7 @@ function assertOutsideSyncFolder(dir: string, env: Record<string, string | undef
   if (!sync || !isAbsolute(sync)) return;
   const d = realResolve(dir);
   const s = realResolve(sync);
-  if (isInside(s, d) || isInside(resolve(sync), resolve(dir))) throw new Error(message);
+  if (deniedInside(s, d) || deniedInside(resolve(sync), resolve(dir))) throw new Error(message);
 }
 
 /**
@@ -283,6 +328,7 @@ export function assertLocalPathAllowed(absPath: string, opts: { scan?: boolean; 
 
   const roots = rootsEnv();
   if (roots.length > 0) {
+    // Lookalike folding only ever widens what is refused: an allowed root matches by case alone.
     const ok = roots.some((r) => isInside(realResolve(r), real));
     if (!ok) {
       throw new Error(
@@ -297,24 +343,22 @@ export function assertLocalPathAllowed(absPath: string, opts: { scan?: boolean; 
   if (!denied) return;
 
   for (const d of denied) {
-    if (isInside(d, real) || isInside(d, lexical)) {
+    if (deniedInside(d, real) || deniedInside(d, lexical)) {
       throw new Error(
         `local path is in a protected location and cannot be used: ${absPath} ` +
           `(set PROTON_DRIVE_LOCAL_ROOT to allow specific folders, or PROTON_DRIVE_ALLOW_SENSITIVE_PATHS=1 to disable this check)`
       );
     }
   }
-  for (const name of [basename(lexical), basename(real)]) {
-    if (nameDenied(name)) {
-      throw new Error(
-        `local path looks like a credential/secret file and cannot be used: ${absPath} ` +
-          `(set PROTON_DRIVE_ALLOW_SENSITIVE_PATHS=1 to disable this check)`
-      );
-    }
+  if (hasSecretSegment(lexical) || hasSecretSegment(real)) {
+    throw new Error(
+      `local path looks like a credential/secret file or folder and cannot be used: ${absPath} ` +
+        `(set PROTON_DRIVE_ALLOW_SENSITIVE_PATHS=1 to disable this check)`
+    );
   }
   if ((opts.scan || opts.ancestors) && isDirectory(real)) {
     for (const d of denied) {
-      if (isInside(real, d) || isInside(lexical, d)) {
+      if (deniedInside(real, d) || deniedInside(lexical, d)) {
         throw new Error(
           `local folder contains protected locations and cannot be scanned: ${absPath}; pick a subfolder ` +
             `(set PROTON_DRIVE_LOCAL_ROOT to allow specific folders, or PROTON_DRIVE_ALLOW_SENSITIVE_PATHS=1 to disable this check)`

@@ -223,6 +223,8 @@ describe("plain sentence", () => {
 });
 
 describe("dialog text", () => {
+  // A list the dialog may shorten. Bulk move and undo are not one since 1.14.3: every item of theirs must be seen.
+  const cutOp = (paths) => ({ tool: "photos_add_to_album", effect: "reversible", fields: { paths, album: "/albums/B" } });
   it("short: the sentence, then exactly the rendered operation", () => {
     assert.equal(dialogText(LINK), `${describeOperation(LINK)}\n\n${renderOperation(LINK)}`);
     const t = dialogText(trashOp(many(5)));
@@ -231,19 +233,19 @@ describe("dialog text", () => {
 
   it("long and not destructive: counts per folder, the first items, and how many are not shown", () => {
     const paths = [...many(30, "/my-files/A"), ...many(10, "/my-files/C")];
-    const t = dialogText(moveOp(paths));
+    const t = dialogText(cutOp(paths));
     assert.ok(dialogLines(t) <= DIALOG_MAX_LINES, `${dialogLines(t)} lines`);
-    assert.match(t, /^Move 40 items into "\/my-files\/B"\./);
+    assert.ok(t.startsWith(`${describeOperation(cutOp(paths))}\n\n`), t);
     assert.match(t, /folder \/my-files\/A: 30/);
     assert.match(t, /folder \/my-files\/C: 10/);
-    assert.match(t, /destinationFolder: \/my-files\/B/);
+    assert.match(t, /album: \/albums\/B/);
     const shown = t.split("\n").filter((l) => l.startsWith("  - ")).length;
     assert.ok(shown >= 1);
     assert.ok(t.includes(`(${40 - shown} more not shown)`), t);
   });
 
   it("very many folders: the rest is counted, nothing silently dropped", () => {
-    const t = dialogText(moveOp(Array.from({ length: 200 }, (_, i) => `/my-files/f${i}/x`)));
+    const t = dialogText(cutOp(Array.from({ length: 200 }, (_, i) => `/my-files/f${i}/x`)));
     assert.ok(dialogLines(t) <= DIALOG_MAX_LINES);
     const listed = (t.match(/^ {2}folder .*: 1$/gm) ?? []).length;
     assert.ok(t.includes(`(+${200 - listed} more folders with ${200 - listed} items)`), t);
@@ -413,7 +415,7 @@ describe("gate: channel order", () => {
   });
 
   it("long and not destructive: the dialog shows the summary", async () => {
-    const op = moveOp(many(120));
+    const op = { tool: "photos_add_to_album", effect: "reversible", fields: { paths: many(120), album: "/albums/B" } };
     const g = gate(["accept"]);
     assert.equal((await g.gate.require(op)).channel, "dialog");
     assert.equal(g.shown[0].message, dialogText(op));

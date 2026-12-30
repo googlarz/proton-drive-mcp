@@ -93,6 +93,8 @@ export interface BatchSpec {
    * (single-item tools) every item is recorded restorable and the undo plan checks the name against the live /trash before it restores.
    */
   checkTrash?: boolean;
+  /** A /trash listing the caller has just made under its lock, used instead of listing again. */
+  trash?: { name: string }[];
   /** Items the caller already read with their uid (drive_cleanup's plan): these are not looked up again. */
   known?: Map<string, Found>;
   /** Say in the result that journalling is switched off (drive_cleanup, whose answer promises an undo code); the older tools stay silent about it. */
@@ -148,7 +150,7 @@ export async function beginBatch(drive: DriveService, jo: JournalOpen, spec: Bat
     const found = await lookup(drive, sorted.filter((p) => !known.has(p)));
     for (const p of sorted) { const k = known.get(p); if (k) found.set(p, k); }
     const trashNames = new Map<string, number>();
-    if (spec.kind === "trash" && spec.checkTrash) for (const t of await drive.listTrash()) trashNames.set(t.name, (trashNames.get(t.name) ?? 0) + 1);
+    if (spec.kind === "trash" && spec.checkTrash) for (const t of spec.trash ?? await drive.listTrash()) trashNames.set(t.name, (trashNames.get(t.name) ?? 0) + 1);
     const batchNames = new Map<string, number>();
     for (const f of found.values()) batchNames.set(f.name, (batchNames.get(f.name) ?? 0) + 1);
 

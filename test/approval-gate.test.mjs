@@ -24,49 +24,51 @@ const syncSetup = (sb) => {
 const both = (...fns) => (sb) => Object.assign({}, ...fns.map((f) => f(sb)));
 const localFile = (sb) => { const p = join(sb.dir, "work", "f.txt"); writeFileSync(p, "data"); return p; };
 
-/** `plan`: without confirmed=true the call is only a plan (bulk tools), so nothing is asked. */
+const ALBUM_A = { FAKE_ALBUMS: "a" };
+/** `plan`: without confirmed=true the call is only a plan (bulk tools), so nothing is asked.
+ *  `runs`: every command, in order, that one approved call sends to the CLI besides reads. */
 const GATED_CASES = [
-  { tool: "drive_auth_logout", args: () => ({}) },
-  { tool: "drive_delete", args: () => ({ path: "/trash/a.txt" }), env: TRASH_A },
-  { tool: "drive_empty_trash", args: () => ({}) },
-  { tool: "drive_share_invite", args: () => ({ path: "/my-files/p", email: "a@example.org", role: "viewer", message: "hello" }) },
-  { tool: "drive_share_revoke", args: () => ({ path: "/my-files/p", email: "a@example.org" }), env: { FAKE_STDOUT: MEMBER } },
-  { tool: "drive_share_set_url", args: () => ({ path: "/my-files/p", role: "viewer" }) },
-  { tool: "drive_share_remove_url", args: () => ({ path: "/my-files/p" }) },
-  { tool: "drive_share_remove_all", args: () => ({ path: "/my-files/p" }), env: { FAKE_STDOUT: MEMBER } },
-  { tool: "drive_share_leave", args: () => ({ path: "/shared-with-me/p" }) },
-  { tool: "drive_invitation_accept", args: () => ({ uid: "inv-1" }) },
-  { tool: "drive_invitation_reject", args: () => ({ uid: "inv-1" }) },
-  { tool: "photos_delete_album", args: () => ({ albumPath: "/albums/a", force: true }) },
-  { tool: "photos_remove_from_album", args: () => ({ albumPath: "/albums/a", photoPath: "/photos/p.jpg" }) },
-  { tool: "drive_bulk_move", args: () => ({ sources: ["/my-files/s/x.txt"], destinationFolder: "/my-files/d" }), plan: true, setup: treeSetup, fakeMode: "tree" },
-  { tool: "drive_bulk_trash", args: () => ({ paths: ["/my-files/s/x.txt"] }), plan: true, setup: treeSetup, fakeMode: "tree" },
-  { tool: "drive_upload", args: (sb) => ({ localPath: localFile(sb), remotePath: "/my-files/d", fileConflictStrategy: "replace" }) },
-  { tool: "drive_download", args: (sb) => ({ remotePath: "/my-files/a.txt", localPath: join(sb.dir, "work", "out"), fileConflictStrategy: "remove" }) },
-  { tool: "photos_download", args: (sb) => ({ photoPaths: ["/photos/p.jpg"], localFolder: join(sb.dir, "work", "pout"), conflictStrategy: "remove" }) },
-  { tool: "drive_write_file", args: () => ({ path: "/my-files/notes.txt", content: "new text" }), setup: syncSetup, noCli: true },
+  { tool: "drive_auth_logout", runs: ["auth logout"], args: () => ({}) },
+  { tool: "drive_delete", runs: ["filesystem delete"], args: () => ({ path: "/trash/a.txt" }), env: TRASH_A },
+  { tool: "drive_empty_trash", runs: ["filesystem empty-trash"], args: () => ({}) },
+  { tool: "drive_share_invite", runs: ["sharing invite"], args: () => ({ path: "/my-files/p", email: "a@example.org", role: "viewer", message: "hello" }) },
+  { tool: "drive_share_revoke", runs: ["sharing remove"], args: () => ({ path: "/my-files/p", email: "a@example.org" }), env: { FAKE_STDOUT: MEMBER } },
+  { tool: "drive_share_set_url", runs: ["sharing set-url"], args: () => ({ path: "/my-files/p", role: "viewer" }) },
+  { tool: "drive_share_remove_url", runs: ["sharing remove-url"], args: () => ({ path: "/my-files/p" }) },
+  { tool: "drive_share_remove_all", runs: ["sharing remove"], args: () => ({ path: "/my-files/p" }), env: { FAKE_STDOUT: MEMBER } },
+  { tool: "drive_share_leave", runs: ["sharing leave"], args: () => ({ path: "/shared-with-me/p" }) },
+  { tool: "drive_invitation_accept", runs: ["invitation accept"], args: () => ({ uid: "inv-1" }) },
+  { tool: "drive_invitation_reject", runs: ["invitation reject"], args: () => ({ uid: "inv-1" }) },
+  { tool: "photos_delete_album", runs: ["album delete"], args: () => ({ albumPath: "/albums/a", force: true }), env: ALBUM_A },
+  { tool: "photos_remove_from_album", runs: ["album remove-photo"], args: () => ({ albumPath: "/albums/a", photoPath: "/photos/p.jpg" }), env: ALBUM_A },
+  { tool: "drive_bulk_move", runs: ["filesystem move"], args: () => ({ sources: ["/my-files/s/x.txt"], destinationFolder: "/my-files/d" }), plan: true, setup: treeSetup, fakeMode: "tree" },
+  { tool: "drive_bulk_trash", runs: ["filesystem trash"], args: () => ({ paths: ["/my-files/s/x.txt"] }), plan: true, setup: treeSetup, fakeMode: "tree" },
+  { tool: "drive_upload", runs: ["filesystem upload"], args: (sb) => ({ localPath: localFile(sb), remotePath: "/my-files/d", fileConflictStrategy: "replace" }) },
+  { tool: "drive_download", runs: ["filesystem download"], args: (sb) => ({ remotePath: "/my-files/a.txt", localPath: join(sb.dir, "work", "out"), fileConflictStrategy: "remove" }) },
+  { tool: "photos_download", runs: ["photo download"], args: (sb) => ({ photoPaths: ["/photos/p.jpg"], localFolder: join(sb.dir, "work", "pout"), conflictStrategy: "remove" }) },
+  { tool: "drive_write_file", runs: [], args: () => ({ path: "/my-files/notes.txt", content: "new text" }), setup: syncSetup, noCli: true },
   // new in 1.11.0: anything that ends up under /shared-with-me
-  { tool: "drive_copy", args: () => ({ sourcePath: "/my-files/a.txt", destinationPath: "/shared-with-me/t" }) },
-  { tool: "drive_move", args: () => ({ sourcePath: "/my-files/a.txt", destinationPath: "/shared-with-me/t/a.txt" }) },
-  { tool: "drive_mkdir", args: () => ({ path: "/shared-with-me/t/new" }) },
-  { tool: "drive_rename", args: () => ({ path: "/shared-with-me/t/a.txt", newName: "b.txt" }) },
-  { tool: "drive_upload", label: "into /shared-with-me", args: (sb) => ({ localPath: localFile(sb), remotePath: "/shared-with-me/t" }) },
-  { tool: "drive_bulk_move", label: "into /shared-with-me", args: () => ({ sources: ["/my-files/s/x.txt"], destinationFolder: "/shared-with-me/t" }), plan: true, setup: (sb) => ({ FAKE_TREE: writeTree(sb.dir, { ...TREE, "/shared-with-me/t": [] }) }), fakeMode: "tree" },
+  { tool: "drive_copy", runs: ["filesystem copy"], args: () => ({ sourcePath: "/my-files/a.txt", destinationPath: "/shared-with-me/t" }) },
+  { tool: "drive_move", runs: ["filesystem move"], args: () => ({ sourcePath: "/my-files/a.txt", destinationPath: "/shared-with-me/t/a.txt" }) },
+  { tool: "drive_mkdir", runs: ["filesystem create-folder"], args: () => ({ path: "/shared-with-me/t/new" }) },
+  { tool: "drive_rename", runs: ["filesystem rename"], args: () => ({ path: "/shared-with-me/t/a.txt", newName: "b.txt" }) },
+  { tool: "drive_upload", runs: ["filesystem upload"], label: "into /shared-with-me", args: (sb) => ({ localPath: localFile(sb), remotePath: "/shared-with-me/t" }) },
+  { tool: "drive_bulk_move", runs: ["filesystem move"], label: "into /shared-with-me", args: () => ({ sources: ["/my-files/s/x.txt"], destinationFolder: "/shared-with-me/t" }), plan: true, setup: (sb) => ({ FAKE_TREE: writeTree(sb.dir, { ...TREE, "/shared-with-me/t": [] }) }), fakeMode: "tree" },
   // anything that reads from /shared-with-me is gated as well
-  { tool: "drive_copy", label: "out of /shared-with-me", args: () => ({ sourcePath: "/shared-with-me/t/a.txt", destinationPath: "/my-files/d" }) },
-  { tool: "drive_move", label: "out of /shared-with-me", args: () => ({ sourcePath: "/shared-with-me/t/a.txt", destinationPath: "/my-files/a.txt" }) },
-  { tool: "drive_rename", label: "inside /shared-with-me (//)", args: () => ({ path: "//shared-with-me/t/a.txt", newName: "b.txt" }) },
-  { tool: "drive_trash", label: "from /shared-with-me", args: () => ({ path: "/shared-with-me/t/a.txt" }) },
-  { tool: "drive_restore", args: () => ({ path: "/trash/a.txt" }), env: TRASH_A },
-  { tool: "drive_bulk_trash", label: "from /shared-with-me", args: () => ({ paths: ["/shared-with-me/t/a.txt"] }), plan: true, setup: (sb) => ({ FAKE_TREE: writeTree(sb.dir, { "/shared-with-me/t": [{ name: "a.txt", type: "file" }] }) }), fakeMode: "tree" },
-  { tool: "drive_bulk_move", label: "out of /shared-with-me", args: () => ({ sources: ["/shared-with-me/t/a.txt"], destinationFolder: "/my-files/d" }), plan: true, setup: (sb) => ({ FAKE_TREE: writeTree(sb.dir, { "/shared-with-me/t": [{ name: "a.txt", type: "file" }], "/my-files/d": [] }) }), fakeMode: "tree" },
+  { tool: "drive_copy", runs: ["filesystem copy"], label: "out of /shared-with-me", args: () => ({ sourcePath: "/shared-with-me/t/a.txt", destinationPath: "/my-files/d" }) },
+  { tool: "drive_move", runs: ["filesystem move"], label: "out of /shared-with-me", args: () => ({ sourcePath: "/shared-with-me/t/a.txt", destinationPath: "/my-files/a.txt" }) },
+  { tool: "drive_rename", runs: ["filesystem rename"], label: "inside /shared-with-me (//)", args: () => ({ path: "//shared-with-me/t/a.txt", newName: "b.txt" }) },
+  { tool: "drive_trash", runs: ["filesystem trash"], label: "from /shared-with-me", args: () => ({ path: "/shared-with-me/t/a.txt" }) },
+  { tool: "drive_restore", runs: ["filesystem restore"], args: () => ({ path: "/trash/a.txt" }), env: TRASH_A },
+  { tool: "drive_bulk_trash", runs: ["filesystem trash"], label: "from /shared-with-me", args: () => ({ paths: ["/shared-with-me/t/a.txt"] }), plan: true, setup: (sb) => ({ FAKE_TREE: writeTree(sb.dir, { "/shared-with-me/t": [{ name: "a.txt", type: "file" }] }) }), fakeMode: "tree" },
+  { tool: "drive_bulk_move", runs: ["filesystem move"], label: "out of /shared-with-me", args: () => ({ sources: ["/shared-with-me/t/a.txt"], destinationFolder: "/my-files/d" }), plan: true, setup: (sb) => ({ FAKE_TREE: writeTree(sb.dir, { "/shared-with-me/t": [{ name: "a.txt", type: "file" }], "/my-files/d": [] }) }), fakeMode: "tree" },
 ];
 // 1.12.0: drive_cleanup (plan/apply like the bulk tools) and drive_undo (action apply) on the stateful fake Drive.
 const DUPES = [folder("d1", "root", "docs"), folder("d2", "root", "inbox"), file("f1", "d1", "a.pdf", { size: 5000, sha1: "S1", mtime: "2020-01-01T00:00:00Z" }), file("f2", "d2", "a (1).pdf", { size: 5000, sha1: "S1", mtime: "2024-01-01T00:00:00Z" })];
 GATED_CASES.push(
-  { tool: "drive_cleanup", args: () => ({ path: "/my-files", fixes: ["duplicates"] }), plan: true, setup: driveSetup(DUPES), fakeMode: "drive" },
+  { tool: "drive_cleanup", runs: ["filesystem trash"], args: () => ({ path: "/my-files", fixes: ["duplicates"] }), plan: true, setup: driveSetup(DUPES), fakeMode: "drive" },
   {
-    tool: "drive_undo", args: () => ({ action: "apply" }), once: true, fakeMode: "drive",
+    tool: "drive_undo", runs: ["filesystem restore"], args: () => ({ action: "apply" }), once: true, fakeMode: "drive",
     setup: (sb) => {
       const env = driveSetup([folder("d1", "root", "docs"), file("f1", "d1", "a.txt", { trashTime: "2026-11-19T10:00:00Z" })])(sb);
       seedJournal(sb, { items: [{ uid: "f1", from: "/my-files/docs/a.txt", name: "a.txt", restorable: true }] });
@@ -90,12 +92,16 @@ const opts = (c, extra = {}) => ({ setup: c.setup, fakeMode: c.fakeMode, env: c.
 describe("A1/A2: gated operations x confirmed x human answer (client can elicit)", { concurrency: 6 }, () => {
   // 4 refusing answers x 3 confirmed values = 12 refusals per case; the gate stops asking after 5 refusals a minute, so they are split over servers.
   const REFUSALS = [["decline", DECLINE, "approval_declined"], ["cancel", CANCEL, "approval_required"], ["accept with approve=false", NO_APPROVE, "approval_declined"], ["client throws", THROWS, "approval_required"]];
-  const combos = REFUSALS.flatMap((x) => CONFIRMED.map((y) => [x, y]));
-  const chunks = [combos.slice(0, 4), combos.slice(4, 8), combos.slice(8)];
+  // A tool without a `confirmed` argument has one variant only: repeating it would send the same request again.
+  const variantsOf = (c) => (NO_CONFIRMED_ARG.has(c.tool) ? CONFIRMED.slice(-1) : CONFIRMED);
+  const chunksOf = (c) => {
+    const combos = REFUSALS.flatMap((x) => variantsOf(c).map((y) => [x, y]));
+    return [combos.slice(0, 4), combos.slice(4, 8), combos.slice(8)].filter((chunk) => chunk.length);
+  };
 
   for (const c of GATED_CASES) {
     it(`${caseName(c)}: a refusing human means zero changes and the matching audit code`, async () => {
-      for (const chunk of chunks) {
+      for (const chunk of chunksOf(c)) {
         // a plan call (bulk tool without confirmed=true) never reaches the human, so it consumes no answer
         const asking = c.plan ? chunk.filter(([, [cLabel]]) => cLabel === "true") : chunk;
         await withServer(opts(c, { replies: asking.map(([[, reply]]) => reply) }), async (ctx) => {
@@ -123,30 +129,29 @@ describe("A1/A2: gated operations x confirmed x human answer (client can elicit)
     it(`${caseName(c)}: an accepting human runs it exactly once and the audit entry names the channel`, async () => {
       await withServer(opts(c, { replies: () => ACCEPT }), async (ctx) => {
         const ops = new Set();
-        for (const [cLabel, cArgs] of CONFIRMED) {
+        for (const [cLabel, cArgs] of variantsOf(c)) {
           if (c.plan && cLabel !== "true") continue; // only the apply call changes anything
           if (c.once && ops.size > 0) continue; // a recorded batch can be undone once
-          const asked = ctx.asked;
+          const asked = ctx.asked, audited = ctx.audit().length;
           const { r, delta } = await callCase(ctx, c, cArgs);
           assert.equal(ctx.asked, asked + 1, `${caseName(c)} confirmed ${cLabel}: asked once`);
-          if (c.noCli) assert.notEqual(r.isError, true, text(r));
-          else assert.ok(delta.length >= 1, `${caseName(c)} confirmed ${cLabel}: reached the CLI (${JSON.stringify(delta)}) ${text(r)}`);
+          assert.notEqual(r.isError, true, `${caseName(c)} confirmed ${cLabel}: ${text(r)}`);
+          assert.deepEqual(delta.map((a) => a.slice(0, 2).join(" ")), c.runs, `${caseName(c)} confirmed ${cLabel}: ${JSON.stringify(delta)}`);
+          assert.equal(ctx.audit().length, audited + 1, "one audit entry per call");
           const entry = ctx.lastAudit();
-          if (!r.isError) {
-            assert.equal(entry.outcome, "ok");
-            assert.equal(entry.approval.channel, "elicitation");
-            assert.match(entry.approval.op, /^[0-9a-f]{16}$/);
-            ops.add(entry.approval.op);
-          }
+          assert.equal(entry.outcome, "ok");
+          assert.equal(entry.approval.channel, "elicitation");
+          assert.match(entry.approval.op, /^[0-9a-f]{16}$/);
+          ops.add(entry.approval.op);
         }
         // confirmed is not part of the operation: the same call hashes the same whatever it says
-        assert.ok(ops.size <= 1, `${caseName(c)}: ${[...ops]}`);
+        assert.equal(ops.size, 1, `${caseName(c)}: ${[...ops]}`);
       });
     });
 
     it(`${caseName(c)}: a client without elicitation is refused (approval_required), zero changes`, async () => {
       await withServer(opts(c, { caps: {} }), async (ctx) => {
-        for (const [cLabel, cArgs] of CONFIRMED) {
+        for (const [cLabel, cArgs] of variantsOf(c)) {
           const planOnly = c.plan && cLabel !== "true";
           const { r, delta } = await callCase(ctx, c, cArgs);
           assert.deepEqual(delta, [], `${caseName(c)} confirmed ${cLabel}`);
@@ -190,8 +195,8 @@ const UNGATED_CASES = [
   { tool: "drive_upload", args: (sb) => ({ localPath: localFile(sb), remotePath: "/my-files/d" }) },
   { tool: "drive_write_file", args: () => ({ path: "/my-files/brand-new.txt", content: "x" }), setup: syncSetup, noCli: true },
   { tool: "photos_create_album", args: () => ({ name: "Trip" }) },
-  { tool: "photos_update_album", args: () => ({ albumPath: "/albums/a", name: "B" }) },
-  { tool: "photos_add_to_album", args: () => ({ albumPath: "/albums/a", photoPath: "/photos/p.jpg" }) },
+  { tool: "photos_update_album", args: () => ({ albumPath: "/albums/a", name: "B" }), env: ALBUM_A },
+  { tool: "photos_add_to_album", args: () => ({ albumPath: "/albums/a", photoPath: "/photos/p.jpg" }), env: ALBUM_A },
   { tool: "photos_upload", args: (sb) => ({ localPaths: [localFile(sb)] }) },
   // the strict mode also asks about the apply step of every bulk tool and the sticky ones above; these two are plan calls in default mode
 ];

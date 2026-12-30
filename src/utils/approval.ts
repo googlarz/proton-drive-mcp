@@ -4,6 +4,7 @@
 import { createHash } from "node:crypto";
 import { canonical } from "./audit.js";
 import { describeOperation } from "./describeOperation.js";
+import { ApprovalStoreRefusal } from "./approvalStore.js";
 import type { DialogAnswer, DialogControls, DialogExtras } from "./macDialog.js";
 import { showValueStrict } from "./text.js";
 import { splitRemotePath } from "../services/drive.js";
@@ -79,7 +80,7 @@ export const TOOL_TITLES: Readonly<Record<string, string>> = {
 // Short answers (who, what role, until when) come first, so that a very long path or list cannot push them out of sight.
 const FIELD_ORDER = [
   "email", "inviter", "role", "expiration", "replacesExistingLink", "resetSettings", "password",
-  "roleChange", "passwordChange", "expirationChange", "itemCount", "totalBytes",
+  "roleChange", "passwordChange", "expirationChange", "itemCount", "totalBytes", "manualRestoreOnly",
   "path", "paths", "sources", "sourcePath", "remotePath", "destinationPath", "destinationFolder", "newName", "localPath",
   "album", "albumName", "name", "uid", "item", "invitedFolder", "trashItems",
   "message", "content", "fileConflictStrategy", "folderConflictStrategy", "conflictStrategy",
@@ -123,7 +124,7 @@ function renderList(key: string, items: string[], cut: ListCut): string[] {
 }
 
 // Readable labels for a few boolean fields; every other key is shown as it is.
-const LABELS: Record<string, string> = { replacesExistingLink: "replaces an existing link", overwritesExisting: "overwrites an existing file" };
+const LABELS: Record<string, string> = { replacesExistingLink: "replaces an existing link", overwritesExisting: "overwrites an existing file", manualRestoreOnly: "cannot be restored from here (same name as another item; only the Proton Drive web or desktop app can)" };
 
 // Values a human must RECOGNISE (who is invited, who invited me, which item). A look-alike letter from another alphabet
 // (Cyrillic "a" in an e-mail address) would pass as ASCII, so every non-ASCII character in them is listed by code point.
@@ -147,7 +148,7 @@ function renderField(key: string, v: FieldValue, cut: ListCut): string[] {
   }
   if (v === null) return [`${key}: none`];
   if (typeof v === "boolean") return [`${LABELS[key] ?? key}: ${v ? "yes" : "no"}`];
-  if (typeof v === "number") return [`${key}: ${Number.isFinite(v) ? v : "invalid"}`];
+  if (typeof v === "number") return [`${LABELS[key] ?? key}: ${Number.isFinite(v) ? v : "invalid"}`];
   if (Array.isArray(v)) return renderList(key, v, cut);
   return [`${key}: ${showValueStrict(v, cut.full ? Infinity : undefined)}${RECOGNISED.has(key) && typeof v === "string" ? nonAsciiNote(v) : ""}`];
 }
@@ -214,7 +215,7 @@ export function dialogLines(text: string): number {
 
 /** Operations whose every item the user must be able to see before saying yes. */
 function mustShowEveryItem(op: Operation): boolean {
-  return op.effect !== "reversible" || op.tool === "drive_bulk_trash" || op.tool === "drive_cleanup" || op.tool === "drive_restore" ||
+  return op.effect !== "reversible" || ["drive_bulk_move", "drive_bulk_trash", "drive_cleanup", "drive_restore", "drive_undo"].includes(op.tool) ||
     ["fileConflictStrategy", "folderConflictStrategy", "conflictStrategy"].some((k) => ["replace", "remove", "create-new-revision"].includes(op.fields[k] as string));
 }
 
@@ -590,7 +591,7 @@ export class ApprovalGate {
   }
 
   /** Writes (or reuses) a pending record and returns the refusal that tells the model what the user must do; undefined when there is no usable store. */
-  private requestInStore(op: Operation, hash: string, summary: string, preface: string, refuse: (c: "approval_required", m: string) => ApprovalResult): ApprovalResult | undefined {
+  private requestInStore(op: Operation, hash: string, summary: string, preface: string, refuse: (c: "approval_required" | "approval_unavailable", m: string) => ApprovalResult): ApprovalResult | undefined {
     const store = this.init.store;
     if (!store) return undefined;
     try {
@@ -599,6 +600,7 @@ export class ApprovalGate {
       return refuse("approval_required", `${describeOperation(op)} ${preface} ${op.tool} needs the user's approval. Tell the user to run ${TERMINAL_HOW(req.code)} in a terminal (this needs Node.js to be installed) and answer yes there; then call ${op.tool} again with exactly the same arguments. The code is only an identifier. It expires in ${Math.max(1, Math.round((req.expiresAt - this.now()) / 60_000))} minute(s).`);
     } catch (err) {
       this.init.onWarning?.(`approval store failed: ${err instanceof Error ? err.message : String(err)}`);
+      if (err instanceof ApprovalStoreRefusal) return refuse("approval_unavailable", `${op.tool} was not run: ${err.message}. Nothing was changed. Tell the user.`);
       return undefined;
     }
   }

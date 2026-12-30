@@ -52,9 +52,12 @@ describe("photoDownload rejects /albums/ paths (CLI 0.8.0: 'Album not found: <al
   });
 });
 
+// An album operation needs the album in the listing.
+const OLD_ALBUM = { FAKE_ALBUMS: "Old" };
+
 describe("rename reports the new album path", () => {
   let sb, c;
-  before(async () => { sb = makeSandbox(); c = await startServer("json", sb); });
+  before(async () => { sb = makeSandbox(); c = await startServer("json", sb, OLD_ALBUM); });
   after(async () => { await c?.close(); sb?.cleanup(); });
 
   it("MCP photos_update_album", async () => {
@@ -78,7 +81,7 @@ describe("rename reports the new album path", () => {
     const sb2 = makeSandbox();
     try {
       const stdout = await new Promise((resolve, reject) => {
-        execFile(process.execPath, [DIST_CLI, "album", "update", "/albums/Old", "--name", "New"], { env: fakeEnv("json", sb2), timeout: 20_000 },
+        execFile(process.execPath, [DIST_CLI, "album", "update", "/albums/Old", "--name", "New"], { env: fakeEnv("json", sb2, OLD_ALBUM), timeout: 20_000 },
           (err, out, errOut) => (err ? reject(new Error(errOut)) : resolve(out)));
       });
       assert.match(stdout, /Album updated: \/albums\/New/);

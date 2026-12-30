@@ -1,5 +1,5 @@
 import type { DriveService } from "./drive.js";
-import { DriveNotAuthenticatedError } from "../utils/errors.js";
+import { DriveNotAuthenticatedError, DriveCliError } from "../utils/errors.js";
 import { callContext } from "../utils/subprocess.js";
 import { logger } from "../utils/logger.js";
 import { stripTrailingSlashes } from "../utils/validation.js";
@@ -662,6 +662,7 @@ export function resetAccountState(): void {
   diskVerified = undefined;
   disk = undefined;
   knownAccountKey = undefined;
+  accountKeyAt = 0;
   refreshFailedAt.clear();
   cache.clear();
 }
@@ -686,8 +687,28 @@ export async function currentAccountKey(svc: DriveService): Promise<string | und
   }
   if (epoch !== accountEpoch) return knownAccountKey; // reset while listing: this answer may belong to the earlier session
   if (seen && knownAccountKey && seen !== knownAccountKey) resetAccountState();
-  if (seen) knownAccountKey = seen;
+  if (seen) { knownAccountKey = seen; accountKeyAt = Date.now(); }
   return knownAccountKey;
+}
+
+const ACCOUNT_KEY_TTL_MS = 30_000;
+const ACCOUNT_KEY_OFFLINE_MS = 5 * 60_000;
+const OFFLINE_RE = /timed out|timeout error|network error|offline error|unable to connect|socket hang up|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|ENETDOWN|EHOSTUNREACH/i;
+let accountKeyAt = 0;
+
+/**
+ * currentAccountKey for read-only use of local data: an answer younger than the TTL is reused, and on a network or timeout
+ * error the last one stands for a few minutes after its check. Logout or a seen account switch forgets it.
+ */
+export async function cachedAccountKey(svc: DriveService): Promise<string | undefined> {
+  if (knownAccountKey && Date.now() - accountKeyAt < ACCOUNT_KEY_TTL_MS) return knownAccountKey;
+  try {
+    return await currentAccountKey(svc);
+  } catch (err) {
+    const offline = err instanceof DriveCliError && OFFLINE_RE.test(err.message);
+    if (offline && knownAccountKey && Date.now() - accountKeyAt < ACCOUNT_KEY_OFFLINE_MS) return knownAccountKey;
+    throw err;
+  }
 }
 
 function loadDisk() {

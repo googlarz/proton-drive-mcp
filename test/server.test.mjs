@@ -29,7 +29,7 @@ function sharedServer(mode = "json", extraEnv = {}) {
   const ctx = { sb: null, c: null };
   before(async () => {
     ctx.sb = makeSandbox();
-    ctx.c = await startServer(mode, ctx.sb, extraEnv);
+    ctx.c = await startServer(mode, ctx.sb, { FAKE_ALBUMS: "Trip,Trip2", ...extraEnv });
   });
   after(async () => {
     await ctx.c?.close();
@@ -300,7 +300,7 @@ describe("argv passed to the CLI", () => {
     assert.ok(argv.includes("--save"));
   });
 
-  it("photos_delete_album omits --force/--save when not passed (force:true only to skip the empty-album check the shared fake CLI can't satisfy)", async () => {
+  it("photos_delete_album omits --force/--save when not passed", async () => {
     await s.c.call("photos_delete_album", { albumPath: "/albums/Trip2", confirmed: true, force: true });
     const argv = find((a) => a[0] === "album" && a[1] === "delete" && a[2] === "/albums/Trip2");
     assert.ok(argv);

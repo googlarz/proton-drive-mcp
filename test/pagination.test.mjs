@@ -8,7 +8,7 @@ import { DriveService } from "../dist/services/drive.js";
 
 async function walk(items, tool, args, limit) {
   const sb = makeSandbox();
-  const c = await startServer("shuffle", sb, { FAKE_STDOUT: JSON.stringify(items) });
+  const c = await startServer("shuffle", sb, { FAKE_STDOUT: JSON.stringify(items), FAKE_ALBUMS: "Trip" });
   try {
     const seen = [];
     for (let offset = 0; ; offset += limit) {

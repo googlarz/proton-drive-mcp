@@ -28,6 +28,7 @@ export function describeOperation(op: Operation): string {
     (revising ? " Files with the same name in Proton Drive are overwritten with a new version." : "");
   /** Photos go to a separate trash this server cannot undo from; "reversible-no-undo" adds its own sentence below. */
   const restorable = (text: string) => (op.effect === "reversible-no-undo" ? "" : text);
+  const manual = typeof v.manualRestoreOnly === "number" ? ` ${v.manualRestoreOnly} of them cannot be restored from here (same name as another item in the trash or in this list): only the Proton Drive web or desktop app can restore those.` : "";
   const localDelete = removing ? " Files or folders on this computer with the same name are deleted first. This cannot be undone." : "";
 
   const sentence = ((): string => {
@@ -44,7 +45,7 @@ export function describeOperation(op: Operation): string {
         const may = v.role === "admin" ? "view, change and share it" : v.role === "editor" ? "view and change it" : "view it";
         return `Invite ${who("email")} to ${name("path")}. They will be able to ${may}, and they get an email right away.`;
       }
-      case "drive_share_revoke": return `Remove the access of ${who("email")} to ${name("path")}. They can no longer open it.`;
+      case "drive_share_revoke": return `Remove the access of ${who("email")} to ${name("path")}. This removes their direct access; a public link, if there is one, still opens it for anyone who has it.`;
       case "drive_share_set_url": {
         const link = v.password === true ? "the link and the password" : "the link";
         const may = v.role === "editor" ? "view, download and change it" : "view and download it";
@@ -60,8 +61,8 @@ export function describeOperation(op: Operation): string {
       case "photos_delete_album": return `Delete the album ${name("albumPath", "(unnamed)")}. This cannot be undone. Your own photos stay in your timeline.`;
       case "photos_remove_from_album": return `Remove the photo ${name("photoPath")} from the album ${name("albumPath", "(unnamed)")}.`;
       case "drive_bulk_move": return `Move ${items("moves")} into ${whole("destinationFolder")}.`;
-      case "drive_bulk_trash": return `Move ${items("paths")} to the trash.${restorable(" You can restore them from the trash.")}`;
-      case "drive_cleanup": return `Move ${items("trash", "redundant item")} (extra copies and empty folders) to the trash.`;
+      case "drive_bulk_trash": return `Move ${items("paths")} to the trash.${restorable(" You can restore them from the trash.")}${manual}`;
+      case "drive_cleanup": return `Move ${items("trash", "redundant item")} (extra copies and empty folders) to the trash.${manual}`;
       case "drive_undo": {
         const n = (k: string) => (Array.isArray(v[k]) ? (v[k] as string[]).length : 0);
         return `Undo an earlier change: restore ${n("restore")} item(s) from the trash and move or rename ${n("moveBack")} item(s) back.`;
@@ -77,7 +78,7 @@ export function describeOperation(op: Operation): string {
       case "drive_mkdir": return `Create the folder ${name("path")}.`;
       case "drive_rename": return `Rename ${name("path")} to ${whole("newName", "a new name")}.`;
       case "drive_trash": return `Move ${name("path")} to the trash.${restorable(" You can restore it from the trash.")}`;
-      case "drive_restore": return `Restore ${v.path ? name("path") : name("item")} from the trash.`;
+      case "drive_restore": return `Restore ${v.path ? name("path") : name("item")} from the trash. It goes back where it was, which the trash does not show: it may be a shared folder, whose members would then see it.`;
       case "photos_create_album": return `Create the photo album ${name("name", "(unnamed)")}.`;
       case "photos_update_album": return `Change the photo album ${name("albumPath", "(unnamed)")}.`;
       case "photos_add_to_album": return `Add the photo ${name("photoPath")} to the album ${name("albumPath", "(unnamed)")}.`;

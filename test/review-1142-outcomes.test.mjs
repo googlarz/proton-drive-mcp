@@ -179,12 +179,12 @@ describe("a call behind the trash lock is told the server is busy", () => {
       const uploading = () => existsSync(ctx.sb.argvLog) && readFileSync(ctx.sb.argvLog, "utf8").includes('"upload"');
       for (let i = 0; i < 200 && !uploading(); i++) await new Promise((r) => setTimeout(r, 50));
       assert.ok(uploading(), "the upload never started");
-      const busy = await ctx.call("drive_trash", { path: "/my-files/a.txt" });
+      const busy = await ctx.call("drive_trash", { path: "/my-files/d/u.txt" }); // the item being replaced
       assert.equal(busy.isError, true, text(busy));
       assert.match(text(busy), /still in progress.*Nothing was changed/s);
       assert.equal(ctx.lastAudit().code, "busy");
       assert.equal(ctx.changes().some((a) => a[1] === "trash"), false);
       assert.ok(!(await upload).isError);
-      assert.ok(!(await ctx.call("drive_trash", { path: "/my-files/a.txt" })).isError);
+      assert.ok(!(await ctx.call("drive_trash", { path: "/my-files/d/u.txt" })).isError);
     }));
 });

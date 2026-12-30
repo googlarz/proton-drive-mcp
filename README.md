@@ -305,6 +305,7 @@ The default config location is per OS (macOS `~/Library/Application Support/Clau
 ```bash
 proton-drive-cli <command> [args]
 ```
+Exit status: `0` done, `1` failed or refused, `3` sent but not confirmed by the Proton Drive CLI (check the result before relying on it or retrying).
 
 Each command accepts only its own flags (see `proton-drive-cli --help`), plus `--json`. Anything else that looks like a flag, including a typo, a single dash or `--flag=value`, is refused before the `proton-drive` CLI is run, and so is an argument more than the command takes. Flags may stand before or after the arguments.
 
@@ -598,7 +599,7 @@ The server offers five MCP prompts (also declared in the MCPB manifest): `organi
 ## Operational notes
 
 - Long listings are paginated (`limit` / `offset`, response `{total, offset, limit, hasMore, items}`) to keep responses small. Responses are compact JSON.
-- Local paths passed to upload/download/photos tools are checked: credential and autostart locations (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.claude*`, keychains, shell start-up files, `LaunchAgents`, `.env` files, …) are refused, ignoring letter case on macOS and Windows. A folder upload is checked entry by entry (a secret-looking file or a symlink out of the folder refuses it), and a download is checked under the name each item will get inside the folder. Set `PROTON_DRIVE_LOCAL_ROOT` to allow only specific directories.
+- Local paths passed to upload/download/photos tools are checked: credential and autostart locations (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.claude*`, keychains, shell start-up files, `LaunchAgents`, `.env` files, …) are refused, ignoring letter case on macOS and Windows. Every segment of the path is checked, and lookalike spellings are refused too. A folder upload is checked entry by entry (a secret-looking file or a symlink out of the folder refuses it), and a download is checked under the name each item will get inside the folder. Set `PROTON_DRIVE_LOCAL_ROOT` to allow only specific directories.
 - The sync-folder tools (`drive_read_file` / `drive_write_file`) refuse to follow symlinks out of `PROTON_DRIVE_SYNC_PATH`.
 - Error messages come from the CLI's own output; the command line (and therefore any `--password`) is never echoed back.
 - `drive_move` accepts a full destination path (parent + new name) for a familiar interface, but the underlying CLI only has separate `move` (change parent) and `rename` (change name) commands — this MCP translates automatically, issuing one or both as needed.
