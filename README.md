@@ -137,6 +137,18 @@ New to this and want to stay cautious? See the [safe-use guide](docs/GUIDE.md).
 
 ---
 
+## Works well with Proton Mail
+
+Run this next to [proton-mail-bridge-client](https://github.com/googlarz/proton-mail-bridge-client) (the same author's Proton Mail server) and Claude can handle mail and files in one conversation:
+
+- **Attachments into Drive.** "Save the invoices from last month's mail to Drive." The mail server saves the files and returns their paths, `drive_mkdir` (with `parents`) makes the folder and `drive_upload` puts them there and reports where they landed. If the mail server's download folder is inside your Proton Drive sync folder, the Drive app syncs them and no upload is needed.
+- **Files too big to attach.** Proton Mail allows 25 MB per message. "Send this video to Anna": Claude asks first, uploads it, creates a link with a password and an expiry date (`drive_share_set_url`), and the mail server writes the link into a draft. You review and send it, and give the password some other way.
+- **Files from Drive into mail.** `drive_download` into the mail server's attachment folder (`PROTONMAIL_ALLOW_ATTACH_DIR`), then attach the file to a draft.
+
+The two servers never call each other: Claude uses both, and each keeps its own permissions and approval questions. Setup and the exact limits are in the mail server's [Large files and Proton Drive](https://github.com/googlarz/proton-mail-bridge-client#large-files-and-proton-drive). If you set `PROTON_DRIVE_LOCAL_ROOT`, the mail server's folders have to be inside it.
+
+---
+
 ## Why this, and not just the Proton Drive CLI?
 
 For syncing, backups and cron jobs, **use the official CLI directly**: it is simpler and that is what it is for. This project does not replace it; it needs it, and wraps it so an AI assistant can drive it. It is worth using when you want to work with your Drive by conversation:
