@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.15.1 — 2026-12-31
+
+- A CLI timeout now says what was being waited for: "cannot reach Proton Drive (drive-api.proton.me)", or that Proton Drive is reachable and the CLI may be waiting for a system prompt (such as a Keychain permission dialog) or the operation is slow. Error types and the unknown-outcome warning are unchanged.
+- To find out, the server now makes its first network request of its own: after its own timeout only, one unauthenticated GET to `https://drive-api.proton.me/tests/ping` (about 5 s at most). `PROTON_DRIVE_REACHABILITY_CHECK=0` switches it off.
+
 ## 1.15.0 — 2026-12-30
 
 - `drive_mkdir` takes `parents: true` (CLI: `mkdir <path> --parents`): missing parent folders are created like `mkdir -p`, existing folders are fine. When an approval is needed it lists every folder that will be created, and allowed roots are checked for each.

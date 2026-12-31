@@ -19,7 +19,7 @@ flowchart LR
 
 - Everything left of the MCP client runs on your machine, except Proton's own servers, which only the official CLI talks to.
 - **What reaches the model provider:** whatever a tool returns and your client sends on: file names, folder structure, and the text of any file you ask Claude to read (also OCR text of scans). Encryption protects the data at rest in the cloud and in transit; it does not protect what you choose to show the model.
-- The server's own source contains no network code (no `http`, `https`, `net`, `fetch` or WebSocket use; checked by searching `src/` on 2026-11-02). There is no telemetry. Network traffic comes from the CLI, your MCP client and the model provider.
+- The server's own source makes one kind of request and otherwise contains no network code (checked by searching `src/` for `http`, `https`, `net`, `fetch` and WebSocket use on 2026-12-31). The one exception: after the server's own CLI timeout it sends an unauthenticated GET to `https://drive-api.proton.me/tests/ping` to say whether Proton Drive is reachable (no user data; `PROTON_DRIVE_REACHABILITY_CHECK=0` switches it off). There is no telemetry. All other network traffic comes from the CLI, your MCP client and the model provider.
 
 ## Assets
 

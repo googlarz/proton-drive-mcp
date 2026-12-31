@@ -4,6 +4,7 @@ import { accessSync, constants, existsSync, realpathSync, statSync } from "node:
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { DriveCliError, DriveCliNotFoundError, DriveNotAuthenticatedError, DriveParseError } from "./errors.js";
+import { reachabilityHint } from "./reachability.js";
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 // Upload and download transfer actual file bytes — use a much longer timeout.
@@ -318,7 +319,7 @@ function interruption(what: string, args: string[]): DriveCliError {
   return new DriveCliError(`${what}. The outcome is unknown: the change may have been applied partly or completely. List the folder or the trash before retrying.`, "", true);
 }
 
-function normalizeExecError(err: unknown, args: string[], opts: RunOptions = {}): never {
+async function normalizeExecError(err: unknown, args: string[], opts: RunOptions = {}): Promise<never> {
   if (
     err instanceof DriveCliError ||
     err instanceof DriveCliNotFoundError ||
@@ -340,7 +341,8 @@ function normalizeExecError(err: unknown, args: string[], opts: RunOptions = {})
   }
 
   if (e.killed === true || e.code === "ETIMEDOUT") {
-    throw interruption(`CLI process timed out after ${timeoutFor(args, opts) / 1000}s`, args);
+    const hint = await reachabilityHint();
+    throw interruption(`CLI process timed out after ${timeoutFor(args, opts) / 1000}s${hint ? `. ${hint}` : ""}`, args);
   }
 
   if (e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
@@ -523,7 +525,7 @@ export async function runDrive(args: string[], opts?: RunOptions): Promise<unkno
       throw new DriveParseError(`Failed to parse CLI output as JSON: ${snippet}`);
     }
   } catch (err) {
-    normalizeExecError(err, args, opts);
+    return await normalizeExecError(err, args, opts);
   }
 }
 
@@ -537,7 +539,7 @@ export async function runDriveRaw(args: string[], opts?: RunOptions): Promise<st
     }
     return stdout;
   } catch (err) {
-    normalizeExecError(err, args);
+    return await normalizeExecError(err, args);
   }
 }
 
